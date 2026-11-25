@@ -112,18 +112,36 @@ def astar(planning_grid: Grid, start_cell: Cell, goal_cell: Cell) -> list[Cell] 
     return None
 
 
-def _path_to_waypoints(path: list[Cell]) -> list[Cell]:
-    """Keep turns and the goal while preserving the same straight segments."""
-    waypoints = []
-    # Start at index 1 because the robot is already at the first pixel.
+def _path_to_waypoints(path: list[Cell], planning_grid: Grid) -> list[Cell]:
+    """Shortcut the grid path with straight segments that have enough clearance."""
+    turns = []
+
+    # Keep only the points where the original A* path changes direction.
     for i in range(1, len(path) - 1):
         previous, current, following = path[i - 1:i + 2]
-        # On this four-neighbor path, a turn changes the axis of motion.
         incoming_vertical = previous[0] == current[0]
         outgoing_vertical = current[0] == following[0]
         if incoming_vertical != outgoing_vertical:
-            waypoints.append(current)
-    waypoints.append(path[-1])
+            turns.append(current)
+    turns.append(path[-1])
+
+    waypoints = []
+    anchor = path[0]
+    next_turn = 0
+
+    while next_turn < len(turns):
+        # Try the goal first, then work backwards to find a clear shortcut.
+        # If none fits, the next original turn is reachable along the A* path.
+        target = len(turns) - 1
+        while target > next_turn and not _segment_is_clear(
+            anchor, turns[target], planning_grid
+        ):
+            target -= 1
+
+        anchor = turns[target]
+        waypoints.append(anchor)
+        next_turn = target + 1
+
     return waypoints
 
 
@@ -143,9 +161,8 @@ def prepare_route(
         robot_radius_m=robot_radius_m, safety_margin_m=safety_margin_m,
     )
     path = astar(grid, start_xy, goal_xy)
-    waypoints = None if path is None else _path_to_waypoints(path)
+    waypoints = None if path is None else _path_to_waypoints(path, grid)
     return grid, waypoints
-
 
 def plan_global_path(
     raw_grid: Grid, start_xy: Cell, goal_xy: Cell, *,
