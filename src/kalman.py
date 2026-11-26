@@ -13,7 +13,7 @@ from typing import Optional, Sequence
 
 import numpy as np
 
-from motion_control_v1 import THYMIO_SPEED_TO_MM_S, THYMIO_WHEEL_BASE_MM, Pose, wrap_angle
+from .motion_control import THYMIO_SPEED_TO_MM_S, THYMIO_WHEEL_BASE_MM, Pose, wrap_angle
 
 
 @dataclass
