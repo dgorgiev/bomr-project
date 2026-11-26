@@ -133,6 +133,8 @@ class Mission:
         self.pause()
         # Retain the grid so the app waits for an explicit Rescan.
         self.waypoints = None
+        self.target = None
+        self.controller.set_path(())
         self.status = reason
 
     def _observe(self, result: VisionResult) -> Pose | None:
@@ -179,6 +181,7 @@ class Mission:
             result.raw_grid.tolist(), self.route_start, goal,
             resolution_m=self.vision.resolution_m,
         )
+        self.controller.set_path([self._waypoint_mm(waypoint) for waypoint in self.waypoints or ()])
         self.status = (
             "Route ready. Press Start." if self.waypoints
             else "No clear route between the robot and goal. Rescan after adjusting the arena."
@@ -206,9 +209,8 @@ class Mission:
         self.controller.reset_motion()
 
     def _log_navigation_decision(
-        self, request: nav.MotionRequest, pose: nav.PosePixels, proximity: list[int],
+        self, request: nav.MotionRequest, index: int, pose: nav.PosePixels, proximity: list[int],
     ) -> None:
-        index = self.nav_state.waypoint_index
         decision = request.mode, index, request.waypoint_xy, request.reason
         if decision == self._last_nav_decision:
             return
@@ -253,6 +255,7 @@ class Mission:
             self.waypoints = None
             self.route_start = None
             self.target = None
+            self.controller.set_path(())
             self.nav_state = nav.NavigationState()
             self.status = "Robot moved. Pausing and replanning from the new pose."
             return None
@@ -278,9 +281,13 @@ class Mission:
             self.nav_state, pose_px, proximity, self.waypoints, self.planning_grid, self.nav_config,
         )
         self.mode = request.mode
-        self._log_navigation_decision(request, pose_px, proximity)
+        index = request.waypoint_index
+        route_index = self.nav_state.waypoint_index if index is None else index
+        self._log_navigation_decision(request, route_index, pose_px, proximity)
         if request.mode in (nav.Mode.ARRET, nav.Mode.ARRIVE):
             self.pause()
+            if request.mode is nav.Mode.ARRIVE:
+                self.controller.finish_path()
             self.status = (
                 "Goal reached. Rescan for a new route." if request.mode is nav.Mode.ARRIVE
                 else f"{request.reason or 'Navigation stopped.'} Rescan to replan."
@@ -288,31 +295,25 @@ class Mission:
             return None
 
         if request.velocity is not None:
-            self.target = None
+            self.target = self.waypoints[index] if index is not None else None
             velocity = request.velocity
             # Local navigation has already checked the requested motion against the map.
             self.controller.set_override(
                 velocity.forward_m_s * 1000, velocity.turn_rad_s, rate_limit=False,
             )
-            return replace(self.controller.step(pose, dt), waypoint_index=self.nav_state.waypoint_index)
+            return replace(self.controller.step(pose, dt), waypoint_index=route_index)
 
-        assert request.waypoint_xy is not None
+        assert request.waypoint_xy is not None and index is not None
+        self.target = request.waypoint_xy
         target_mm = self._waypoint_mm(request.waypoint_xy)
-        is_goal = request.waypoint_xy == self.waypoints[-1]
-        if request.waypoint_xy != self.target:
-            self.target = request.waypoint_xy
-            next_index = self.nav_state.waypoint_index + 1
-            following = (
-                self._waypoint_mm(self.waypoints[next_index])
-                if request.mode is nav.Mode.SUIVRE and next_index < len(self.waypoints) else None
-            )
-            self.controller.set_path(
-                [target_mm], final_is_goal=is_goal, following_waypoint=following,
-            )
+        is_goal = index == len(self.waypoints) - 1
         # Give navigation a chance to reach the corner more closely before pausing.
         distance_mm = hypot(x - target_mm[0], y - target_mm[1])
-        if not is_goal and distance_mm < HELD_WAYPOINT_STOP_DISTANCE_MM:
-            reason = request.reason or "Navigation still requests the current intermediate waypoint."
+        if (
+            request.mode is nav.Mode.SUIVRE and not is_goal and request.reason is not None
+            and distance_mm < HELD_WAYPOINT_STOP_DISTANCE_MM
+        ):
+            reason = request.reason
             LOG.warning(
                 "Stopping at waypoint %s. %s Pose (%.1f, %.1f) px, distance %.1f mm, "
                 "blocked-waypoint stop distance %.1f mm, arrival tolerance %.1f mm.",
@@ -325,6 +326,7 @@ class Mission:
             self.pause()
             self.status = "Stopped at an intermediate waypoint. Rescan to replan."
             return None
+        self.controller.select_waypoint(index)
         return self.controller.step(pose, dt)
 
     def _waypoint_mm(self, waypoint: nav.Cell) -> tuple[float, float]:
@@ -403,11 +405,10 @@ class Preview:
     def _legend(self, canvas: Image, mission: Mission) -> None:
         tolerance_mm = mission.nav_config.waypoint_tolerance_px * mission.mm_per_px
         robot_radius_mm = nav.DEFAULT_ROBOT_RADIUS_M * 1000
-        clearance_mm = robot_radius_mm + nav.DEFAULT_SAFETY_MARGIN_M * 1000
         entries = (
             (476, 404, f"Robot radius {robot_radius_mm:g} mm", self.ROBOT_COLOR),
             (630, 404, "Fixed obstacle", self.OBSTACLE_COLOR),
-            (784, 404, f"Blocked zone {clearance_mm:g} mm", self.CLEARANCE_COLOR),
+            (784, 404, f"Collision zone {robot_radius_mm:g} mm", self.CLEARANCE_COLOR),
             (476, 423, f"Waypoint ({tolerance_mm:g} mm)", self.WAYPOINT_COLOR),
             (630, 423, "Active waypoint", self.TARGET_COLOR),
             (784, 423, "Goal", self.GOAL_COLOR),
@@ -552,7 +553,7 @@ async def run(robot: ThymioDriver, client: ClientAsync, camera: Camera, vision: 
         status = mission.status
         if command is not None:
             status = (
-                f"Driving {mission.mode.name}, waypoint {mission.nav_state.waypoint_index + 1}/"
+                f"Driving {mission.mode.name}, waypoint {command.waypoint_index + 1}/"
                 f"{len(mission.waypoints or ())}, controller {command.mode.name}."
             )
         if status != last_status or now >= next_status_log:

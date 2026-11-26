@@ -137,7 +137,9 @@ def _avoidance_velocity(
     return Velocity(speed, max(-turn / 2, min(turn / 2, course_error))), "Steering back toward the route heading"
 
 
-def _aim_at_rejoin_point(pose: PosePixels, target: Cell, config: LocalNavConfig) -> MotionRequest:
+def _aim_at_rejoin_point(
+    pose: PosePixels, target: Cell, waypoint_index: int, config: LocalNavConfig,
+) -> MotionRequest:
     # Face the rejoin point first so the sensors can check the way ahead.
     if not _waypoint_reached(pose, target, config.waypoint_tolerance_px):
         heading = atan2(pose.y - target[1], target[0] - pose.x)
@@ -145,8 +147,14 @@ def _aim_at_rejoin_point(pose: PosePixels, target: Cell, config: LocalNavConfig)
         if abs(error) > config.rejoin_heading_tolerance_rad:
             limit = config.avoid_turn_rad_s
             turn = max(-limit, min(limit, 2 * error))
-            return MotionRequest(Mode.REJOINDRE, velocity=Velocity(0, turn), reason=f"Aligning with rejoin waypoint {target}")
-    return MotionRequest(Mode.REJOINDRE, waypoint_xy=target, reason="Following a clear segment back to the route")
+            return MotionRequest(
+                Mode.REJOINDRE, velocity=Velocity(0, turn), reason=f"Aligning with rejoin waypoint {target}",
+                waypoint_index=waypoint_index,
+            )
+    return MotionRequest(
+        Mode.REJOINDRE, waypoint_xy=target, reason="Following a clear segment back to the route",
+        waypoint_index=waypoint_index,
+    )
 
 
 def step_local_navigation(
@@ -170,7 +178,7 @@ def step_local_navigation(
                 return MotionRequest(Mode.ARRET, reason="Le segment de reprise est bloqué sur la carte.")
             if _waypoint_reached(pose, target, config.waypoint_tolerance_px):
                 return state.rejoin_index
-            return _aim_at_rejoin_point(pose, target, config)
+            return _aim_at_rejoin_point(pose, target, state.rejoin_index, config)
         # Turning toward the rejoin point revealed the box again. Keep detouring.
         state.rejoin_index = None
         state.last_obstacle_progress_px = progress
@@ -199,7 +207,7 @@ def step_local_navigation(
                     continue
                 if _segment_is_clear(xy, target, planning_grid):
                     state.rejoin_index = i
-                    return _aim_at_rejoin_point(pose, target, config)
+                    return _aim_at_rejoin_point(pose, target, i, config)
     else:
         # Any reading above the clearance threshold breaks the streak.
         state.clear_count = 0

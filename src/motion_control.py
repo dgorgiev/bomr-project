@@ -137,6 +137,26 @@ class MotionController:
         self._resync_pending = False
         self.mode = Mode.TRACK if self.path else Mode.IDLE   # chemin vide -> rien à faire
 
+    def select_waypoint(self, index: int) -> None:
+        """Track a waypoint that navigation selected on the loaded route."""
+        if not 0 <= index < len(self.path):
+            raise IndexError(f"Waypoint index {index} is outside the loaded route.")
+        if index == self.index and self._override is None and not self._resync_pending:
+            return
+
+        self.index = index
+        self._segment_start = None
+        self._override = None
+        self._resync_pending = False
+        self.mode = Mode.TRACK
+
+    def finish_path(self) -> None:
+        """Record arrival at the route's goal and clear motion state."""
+        self.reset_motion()
+        self._resync_pending = False
+        self.index = len(self.path)
+        self.mode = Mode.FINISHED
+
     def set_override(self, v: float, omega: float, *, rate_limit: bool = True) -> None:
         # appelé par la nav qd elle veut éviter un obstacle
         self._override = (float(v), float(omega))
@@ -187,9 +207,7 @@ class MotionController:
 
         reached = self._manage_waypoints and self._advance_waypoints(x, y)
         if self.index >= len(self.path):    # fini
-            self.mode = Mode.FINISHED
-            self._v.reset()
-            self._w.reset()
+            self.finish_path()
             cmd = self._zero(Mode.FINISHED)
             cmd.waypoint_reached = reached
             return cmd
