@@ -125,7 +125,7 @@ def _path_to_waypoints(
     """Connect candidate points while preferring clearance along each leg.
 
     Intermediate waypoints must clear the waypoint margin. A leg may use
-    the footprint grid if an endpoint lies in the margin or the preferred
+    the detected-obstacle grid if an endpoint lies in the margin or the preferred
     route could not be followed through a narrow passage.
     """
     candidates = [path[0]]
@@ -167,8 +167,8 @@ def prepare_route(
     robot_radius_m: float = DEFAULT_ROBOT_RADIUS_M,
     safety_margin_m: float = DEFAULT_SAFETY_MARGIN_M,
 ) -> tuple[list[list[int]], list[Cell] | None]:
-    """Plan waypoint placement and return the footprint grid for live checks."""
-    collision_grid = prepare_map(raw_grid, resolution_m=resolution_m, robot_radius_m=robot_radius_m)
+    """Plan with clearance and return only detected obstacles for live checks."""
+    collision_grid = [list(row) for row in raw_grid]
     sx, sy = start_xy
     gx, gy = goal_xy
     if collision_grid[sy][sx] or collision_grid[gy][gx]:
@@ -319,7 +319,7 @@ def _finish(state: NavigationState, request: MotionRequest) -> MotionRequest:
 
 def _follow_route(
     state: NavigationState, pose: PosePixels, waypoints: Sequence[Cell],
-    planning_grid: Grid, tolerance_px: float,
+    planning_grid: Grid, tolerance_px: float, *, advance_waypoints: bool = True,
 ) -> MotionRequest:
     """Advance past reached waypoints and stop at the last one."""
     position = (pose.x, pose.y)
@@ -327,7 +327,7 @@ def _follow_route(
         i = state.waypoint_index
         target = waypoints[i]
         hold_reason = None
-        if _waypoint_reached(pose, target, tolerance_px):
+        if advance_waypoints and _waypoint_reached(pose, target, tolerance_px):
             if i + 1 == len(waypoints):
                 return _finish(state, MotionRequest(Mode.ARRIVE, waypoint_index=i))
             next_target = waypoints[i + 1]
@@ -350,12 +350,14 @@ def _follow_route(
 def step_navigation(
     state: NavigationState, pose: PosePixels, prox_horizontal: Sequence[int] | None,
     waypoints: Sequence[Cell] | None, planning_grid: Grid, config: LocalNavConfig,
+    *, advance_waypoints: bool = True,
 ) -> MotionRequest:
     """Follow the route or delegate a detour on each fresh sensor reading.
 
     Keep the same state, grid, and waypoints for the current route. Pass
     the latest pose and proximity readings on each call; None means the
-    proximity readings are unavailable.
+    proximity readings are unavailable. Set advance_waypoints=False when
+    the motion controller owns progress along the route.
     """
     if state.terminal_request is not None:
         return state.terminal_request
@@ -363,7 +365,10 @@ def step_navigation(
         return _finish(state, MotionRequest(Mode.ARRET, reason="Trajet ou mesures absents."))
 
     if state.detour is None:
-        request = _follow_route(state, pose, waypoints, planning_grid, config.waypoint_tolerance_px)
+        request = _follow_route(
+            state, pose, waypoints, planning_grid, config.waypoint_tolerance_px,
+            advance_waypoints=advance_waypoints,
+        )
         # A clear front lets the waypoint request go straight to motion control.
         if request.mode is not Mode.SUIVRE or _front_level(prox_horizontal) < config.enter_threshold:
             return request
@@ -386,4 +391,7 @@ def step_navigation(
 
     state.waypoint_index = result  # Local avoidance returns the waypoint it reached.
     state.detour = None
-    return _follow_route(state, pose, waypoints, planning_grid, config.waypoint_tolerance_px)
+    return _follow_route(
+        state, pose, waypoints, planning_grid, config.waypoint_tolerance_px,
+        advance_waypoints=advance_waypoints,
+    )

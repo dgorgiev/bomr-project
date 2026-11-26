@@ -19,14 +19,15 @@ from tdmclient import ClientAsync
 
 from src import navigation as nav
 from src.kalman import PoseEKF, UpdateStatus
-from src.motion_control import WAYPOINT_TOLERANCE_MM, MotionCommand, MotionController, Pose, ThymioDriver
+from src.motion_control import Mode as MotionMode
+from src.motion_control import MotionCommand, MotionController, Pose, ThymioDriver
 from src.navigation_local import LocalNavConfig
 from src.vision import Image, Vision, VisionConfig, VisionResult
 
 CONTROL_PERIOD_S = 0.05
 CAMERA_POSE_TIMEOUT_S = 0.4
 MOTOR_TIMEOUT_S = 0.5
-HELD_WAYPOINT_STOP_DISTANCE_MM = 5.0
+WAYPOINT_TOLERANCE_MM = 5.0
 STARTUP_TIMEOUT_S = 8.0
 STATUS_LOG_PERIOD_S = 5.0
 LOG = logging.getLogger(__name__)
@@ -94,6 +95,24 @@ class Camera:
             device.release()
 
 
+class AcknowledgedThymioDriver(ThymioDriver):
+    """Check that Device Manager accepts each motor command."""
+
+    async def apply(self, cmd: MotionCommand) -> None:
+        await self._set_targets(cmd.left, cmd.right)
+
+    async def stop(self) -> None:
+        await self._set_targets(0, 0)
+
+    async def _set_targets(self, left: int, right: int) -> None:
+        reply = await self.node.set_variables({
+            "motor.left.target": [left],
+            "motor.right.target": [right],
+        })
+        if reply is not None:
+            raise RuntimeError(f"Thymio rejected motor targets ({left}, {right}): {reply}")
+
+
 class Mission:
     """Fuse robot feedback, plan one route per scan, and gate motor commands."""
 
@@ -111,8 +130,7 @@ class Mission:
             avoid_turn_rad_s=0.8,
             lookahead_s=0.35,
         )
-        # Navigation owns waypoint advancement and arrival in the integrated loop.
-        self.controller = MotionController(manage_waypoints=False)
+        self.controller = MotionController()
         self.nav_state = nav.NavigationState()
         self.filter: PoseEKF | None = None
         self.last_pose_at: float | None = None
@@ -206,7 +224,7 @@ class Mission:
             self.status = "Paused. Press Start to resume."
         self.driving = False
         self._last_nav_decision = None
-        self.controller.reset_motion()
+        self.controller.step(None, 0.0)
 
     def _log_navigation_decision(
         self, request: nav.MotionRequest, index: int, pose: nav.PosePixels, proximity: list[int],
@@ -241,11 +259,11 @@ class Mission:
         update_status = UpdateStatus.NO_MEASUREMENT
         if self.filter is None:
             if measurement is not None:
-                self.filter = PoseEKF(measurement)
+                self.filter = PoseEKF(measurement, captured_at=captured_at)
                 update_status = UpdateStatus.ACCEPTED
         else:
             v, omega = self.controller.wheels_to_unicycle(*wheels)
-            update_status = self.filter.step(v, omega, dt, measurement)
+            update_status = self.filter.step(v, omega, dt, measurement, captured_at=captured_at)
 
         if update_status in (UpdateStatus.ACCEPTED, UpdateStatus.KIDNAPPED):
             self.last_pose_at = captured_at
@@ -257,10 +275,8 @@ class Mission:
             self.target = None
             self.controller.set_path(())
             self.nav_state = nav.NavigationState()
-            self.status = "Robot moved. Pausing and replanning from the new pose."
+            self.status = "Camera confirmed a pose jump. Paused to replan."
             return None
-        if update_status is UpdateStatus.REJECTED:
-            LOG.debug("Kalman filter rejected a camera pose.")
         if update_status is UpdateStatus.ACCEPTED and observation is not None and self.planning_grid is None:
             self._plan(observation)
 
@@ -279,6 +295,7 @@ class Mission:
         pose_px = nav.PosePixels(x / self.mm_per_px, -y / self.mm_per_px, heading)
         request = nav.step_navigation(
             self.nav_state, pose_px, proximity, self.waypoints, self.planning_grid, self.nav_config,
+            advance_waypoints=False,
         )
         self.mode = request.mode
         index = request.waypoint_index
@@ -286,8 +303,6 @@ class Mission:
         self._log_navigation_decision(request, route_index, pose_px, proximity)
         if request.mode in (nav.Mode.ARRET, nav.Mode.ARRIVE):
             self.pause()
-            if request.mode is nav.Mode.ARRIVE:
-                self.controller.finish_path()
             self.status = (
                 "Goal reached. Rescan for a new route." if request.mode is nav.Mode.ARRIVE
                 else f"{request.reason or 'Navigation stopped.'} Rescan to replan."
@@ -297,37 +312,47 @@ class Mission:
         if request.velocity is not None:
             self.target = self.waypoints[index] if index is not None else None
             velocity = request.velocity
-            # Local navigation has already checked the requested motion against the map.
-            self.controller.set_override(
-                velocity.forward_m_s * 1000, velocity.turn_rad_s, rate_limit=False,
+            # Convert the exact velocity that local navigation checked.
+            self.controller.step(None, 0.0)
+            self.controller.mode = MotionMode.OVERRIDE
+            left, right = self.controller.unicycle_to_wheels(
+                velocity.forward_m_s * 1000, velocity.turn_rad_s,
             )
-            return replace(self.controller.step(pose, dt), waypoint_index=route_index)
+            return MotionCommand(left, right, MotionMode.OVERRIDE, route_index)
 
         assert request.waypoint_xy is not None and index is not None
-        self.target = request.waypoint_xy
-        target_mm = self._waypoint_mm(request.waypoint_xy)
-        is_goal = index == len(self.waypoints) - 1
-        # Give navigation a chance to reach the corner more closely before pausing.
-        distance_mm = hypot(x - target_mm[0], y - target_mm[1])
-        if (
-            request.mode is nav.Mode.SUIVRE and not is_goal and request.reason is not None
-            and distance_mm < HELD_WAYPOINT_STOP_DISTANCE_MM
-        ):
-            reason = request.reason
-            LOG.warning(
-                "Stopping at waypoint %s. %s Pose (%.1f, %.1f) px, distance %.1f mm, "
-                "blocked-waypoint stop distance %.1f mm, arrival tolerance %.1f mm.",
-                self.target, reason, pose_px.x, pose_px.y, distance_mm,
-                HELD_WAYPOINT_STOP_DISTANCE_MM, WAYPOINT_TOLERANCE_MM,
-            )
+        if self.controller.index != index or self.controller.mode is MotionMode.OVERRIDE:
+            # Navigation can pick a new route entry after a detour.
+            self.controller.index = index
+            self.controller.mode = MotionMode.TRACK
+            self.controller._segment_start = None
+        command = self.controller.step(pose, dt)
+        if self.controller.finished:
+            self.mode = nav.Mode.ARRIVE
+            self.target = self.waypoints[-1]
+            self.nav_state.terminal_request = nav.MotionRequest(nav.Mode.ARRIVE, waypoint_index=len(self.waypoints) - 1)
+            self.pause()
+            self.status = "Goal reached. Rescan for a new route."
+            return None
+
+        target = self.waypoints[command.waypoint_index]
+        self.target = target
+        position = pose_px.x, pose_px.y
+        blocker = nav._segment_blocker(position, target, self.planning_grid)
+        if blocker is not None:
+            reason = f"The segment to waypoint {target} hits blocked map cell {blocker}."
             self.mode = nav.Mode.ARRET
             self.nav_state.terminal_request = nav.MotionRequest(nav.Mode.ARRET, reason=reason)
             self.nav_state.detour = None
             self.pause()
-            self.status = "Stopped at an intermediate waypoint. Rescan to replan."
+            self.status = f"{reason} Rescan to replan."
             return None
-        self.controller.select_waypoint(index)
-        return self.controller.step(pose, dt)
+        if command.waypoint_index != index:
+            LOG.info("Motion control advanced to waypoint %d. Target %s.", command.waypoint_index + 1, target)
+        if self.nav_state.detour is None or command.waypoint_index != index:
+            self.nav_state.waypoint_index = command.waypoint_index
+            self.nav_state.detour = None
+        return command
 
     def _waypoint_mm(self, waypoint: nav.Cell) -> tuple[float, float]:
         x, y = waypoint
@@ -482,7 +507,7 @@ class Preview:
         cv2.circle(image, center, 2, self.ROBOT_COLOR, cv2.FILLED, cv2.LINE_AA)
 
 
-async def run(robot: ThymioDriver, client: ClientAsync, camera: Camera, vision: Vision) -> None:
+async def run(robot: AcknowledgedThymioDriver, client: ClientAsync, camera: Camera, vision: Vision) -> None:
     LOG.info("Opening the camera preview.")
     mission = Mission(vision)
     preview = Preview()
@@ -615,17 +640,14 @@ async def main(args: argparse.Namespace) -> None:
         node = await wait_for_robot(selected.lock(), STARTUP_TIMEOUT_S, "locking the Thymio")
 
         with node:
-            robot = ThymioDriver(node)
+            robot = AcknowledgedThymioDriver(node)
             camera = None
             try:
                 LOG.info("Thymio locked. Sending the initial motor stop.")
                 await wait_for_robot(robot.stop(), MOTOR_TIMEOUT_S, "sending the initial motor stop")
-                LOG.info("Waiting for wheel speed feedback.")
-                await wait_for_robot(robot.start(), STARTUP_TIMEOUT_S, "waiting for wheel speed feedback")
-                LOG.info("Waiting for horizontal proximity readings.")
+                LOG.info("Waiting for wheel speed and horizontal proximity feedback.")
                 await wait_for_robot(
-                    node.wait_for_variables({robot.PROXIMITY}), STARTUP_TIMEOUT_S,
-                    "waiting for horizontal proximity readings",
+                    robot.start(), STARTUP_TIMEOUT_S, "waiting for wheel speed and proximity feedback",
                 )
                 LOG.info("Thymio sensors are ready. Opening camera %d.", args.camera)
                 camera = Camera(args.camera)
