@@ -20,7 +20,7 @@ Cell: TypeAlias = tuple[int, int]
 class VisionConfig:
     """Physical arena dimensions and the marker and obstacle detection settings."""
 
-    map_size_cm: tuple[float, float] = (100.0, 70.0)
+    map_size_cm: tuple[float, float] = (60.0, 60.0)
     px_per_cm: float = 5.0
     aruco_dict: str = "DICT_4X4_50"
     robot_marker_id: int = 0
