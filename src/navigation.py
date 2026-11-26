@@ -14,7 +14,7 @@ from math import ceil, floor, hypot, inf
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .local_navigation import LocalNavConfig, LocalNavState
+    from .navigation_local import LocalNavConfig, LocalNavState
 
 Cell = tuple[int, int]
 Grid = Sequence[Sequence[int]]
@@ -321,7 +321,7 @@ def step_navigation(
 
     # Start local avoidance only after detection. Keep using it until the
     # robot has reached a waypoint on the global route again.
-    from .local_navigation import start_local_avoidance, step_local_navigation
+    from .navigation_local import start_local_avoidance, step_local_navigation
 
     if state.detour is None:
         state.detour = start_local_avoidance(

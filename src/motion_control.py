@@ -200,9 +200,15 @@ class ThymioDriver:
         return self.node.v.motor.left.speed, self.node.v.motor.right.speed
 
     async def apply(self, cmd: MotionCommand) -> None:
-        await self.node.set_variables({"motor.left.target": [cmd.left],
-                                       "motor.right.target": [cmd.right]})
+        await self._set_targets(cmd.left, cmd.right)
 
     async def stop(self) -> None:
-        # moteurs à 0
-        await self.node.set_variables({"motor.left.target": [0], "motor.right.target": [0]})
+        await self._set_targets(0, 0)
+
+    async def _set_targets(self, left: int, right: int) -> None:
+        reply = await self.node.set_variables({
+            "motor.left.target": [left],
+            "motor.right.target": [right],
+        })
+        if reply is not None:
+            raise RuntimeError(f"Thymio rejected motor targets ({left}, {right}): {reply}")
