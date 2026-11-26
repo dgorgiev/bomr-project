@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import sys
+import logging
+from collections.abc import Awaitable
 from contextlib import suppress
 from dataclasses import replace
 from math import cos, hypot, isfinite, sin
 from threading import Event, Lock, Thread
 from time import monotonic
+from typing import TypeVar
 
 import cv2
 import numpy as np
@@ -26,6 +28,9 @@ CONTROL_PERIOD_S = 0.05
 CAMERA_POSE_TIMEOUT_S = 0.4
 MOTOR_TIMEOUT_S = 0.5
 STARTUP_TIMEOUT_S = 8.0
+STATUS_LOG_PERIOD_S = 5.0
+LOG = logging.getLogger(__name__)
+T = TypeVar("T")
 WINDOW = "Thymio"
 BUTTONS = ("Start", "Stop", "Rescan", "Quit")
 BUTTON_STEP = 108
@@ -34,6 +39,13 @@ KEY_ACTIONS = {
     ord("g"): "Start", ord("s"): "Stop", ord("r"): "Rescan",
     ord("q"): "Quit", 27: "Quit",
 }
+
+
+async def wait_for_robot(operation: Awaitable[T], timeout: float, activity: str) -> T:
+    try:
+        return await asyncio.wait_for(operation, timeout=timeout)
+    except asyncio.TimeoutError as error:
+        raise RuntimeError(f"Timed out after {timeout:g} s while {activity}.") from error
 
 
 class Camera:
@@ -66,6 +78,7 @@ class Camera:
         try:
             if not device.open(self.index):
                 raise RuntimeError(f"Cannot open camera {self.index}. Check the camera index and permissions.")
+            LOG.info("Camera %d opened. Waiting for its first frame.", self.index)
             while not self._halt.is_set():
                 ok, frame = device.read()
                 if ok and frame is not None and frame.size:
@@ -74,6 +87,7 @@ class Camera:
                 else:
                     self._halt.wait(CONTROL_PERIOD_S)
         except (cv2.error, RuntimeError) as error:
+            LOG.debug("Camera capture failed.", exc_info=True)
             with self._lock:
                 self._error = str(error)
         finally:
@@ -151,6 +165,11 @@ class Mission:
                 height, width = result.raw_grid.shape
                 self.route_start = min(round(robot.x), width - 1), min(round(robot.y), height - 1)
                 self.goal = result.goal_xy
+                LOG.info(
+                    "Planning route from %s to %s on the %d × %d arena grid.",
+                    self.route_start, self.goal, width, height,
+                )
+                planned_at = monotonic()
                 self.planning_grid, self.waypoints = nav.prepare_route(
                     result.raw_grid.tolist(), self.route_start, self.goal,
                     resolution_m=self.vision.resolution_m,
@@ -159,14 +178,20 @@ class Mission:
                     "Route ready. Press Start." if self.waypoints
                     else "No clear route between the robot and goal. Rescan after adjusting the arena."
                 )
+                LOG.info(
+                    "Route search produced %d waypoints in %.2f s.",
+                    len(self.waypoints or ()), monotonic() - planned_at,
+                )
 
         return robot.x * self.mm_per_px, -robot.y * self.mm_per_px, robot.heading_rad
 
     def _start(self) -> None:
         if not self.waypoints or self.nav_state.terminal_request is not None:
+            LOG.warning("Start ignored. %s", self.status)
             return
         if not self._tracking_is_fresh(monotonic()):
             self.status = "Waiting for a fresh robot pose before starting."
+            LOG.warning("Start ignored. %s", self.status)
             return
         self.driving = True
 
@@ -330,6 +355,7 @@ class Preview:
 
 
 async def run(robot: ThymioDriver, client: ClientAsync, camera: Camera, vision: Vision) -> None:
+    LOG.info("Opening the camera preview.")
     mission = Mission(vision)
     preview = Preview()
     raw = None
@@ -338,18 +364,24 @@ async def run(robot: ThymioDriver, client: ClientAsync, camera: Camera, vision: 
     previous = monotonic()
     camera_started_at = previous
     motors_active = False
+    last_status = None
+    next_status_log = previous
     preview.show(raw, result, mission)
 
     while True:
         now = monotonic()
         action = preview.action()
+        if action is not None:
+            LOG.info("%s requested.", action)
         if action == "Quit":
             return
         if action in ("Stop", "Rescan"):
-            await asyncio.wait_for(robot.stop(), timeout=MOTOR_TIMEOUT_S)
+            await wait_for_robot(robot.stop(), MOTOR_TIMEOUT_S, "sending the requested motor stop")
+            LOG.info("Motor stop acknowledged.")
             motors_active = False
             mission.pause()
             if action == "Rescan":
+                LOG.info("Clearing the existing calibration, map, and route.")
                 vision.reset()
                 mission = Mission(vision)
                 result = None
@@ -370,6 +402,8 @@ async def run(robot: ThymioDriver, client: ClientAsync, camera: Camera, vision: 
             if first_frame:
                 # Give the window a chance to show video before the first vision pass.
                 mission.status = "Camera connected. Looking for arena markers."
+                height, width = raw.shape[:2]
+                LOG.info("Received first camera frame (%d × %d). Starting vision.", width, height)
             else:
                 result = observation = vision.process(raw)
         elif raw is None and now - camera_started_at >= STARTUP_TIMEOUT_S:
@@ -381,11 +415,34 @@ async def run(robot: ThymioDriver, client: ClientAsync, camera: Camera, vision: 
         )
         previous = now
         if command is not None:
-            await asyncio.wait_for(robot.apply(command), timeout=MOTOR_TIMEOUT_S)
+            await wait_for_robot(robot.apply(command), MOTOR_TIMEOUT_S, "sending wheel targets")
             motors_active = command.left != 0 or command.right != 0
         elif motors_active:
-            await asyncio.wait_for(robot.stop(), timeout=MOTOR_TIMEOUT_S)
+            await wait_for_robot(robot.stop(), MOTOR_TIMEOUT_S, "stopping the motors")
             motors_active = False
+
+        status = mission.status
+        if command is not None:
+            status = (
+                f"Driving {mission.mode.name}, waypoint {mission.nav_state.waypoint_index + 1}/"
+                f"{len(mission.waypoints or ())}, controller {command.mode.name}."
+            )
+        if status != last_status or now >= next_status_log:
+            LOG.info("%s", status)
+            if result is not None:
+                LOG.info(
+                    "Vision frame age %.2f s, corners %s, calibrated %s, robot visible %s, goal visible %s.",
+                    monotonic() - captured_at, result.corner_ids, result.calibrated,
+                    result.robot_pose is not None, result.goal_xy is not None,
+                )
+                LOG.debug("Calibration error (cm) %s, camera obstructed %s.", result.calibration_error_cm, result.blind)
+            targets = (command.left, command.right) if command is not None else (0, 0)
+            LOG.debug("Measured wheels %s, wheel targets %s, proximity %s.", wheels, targets, proximity)
+            if mission.filter is not None:
+                x, y, heading = mission.filter.pose
+                LOG.debug("Filtered pose (%.1f mm, %.1f mm, %.2f rad), target pixel %s.", x, y, heading, mission.target)
+            last_status = status
+            next_status_log = now + STATUS_LOG_PERIOD_S
 
         preview.show(raw, result, mission)
         await asyncio.sleep(max(0.0, CONTROL_PERIOD_S - (monotonic() - now)))
@@ -399,42 +456,59 @@ async def main(args: argparse.Namespace) -> None:
         corner_marker_ids=tuple(args.corner_markers),
     ))
 
-    print("Connecting to Thymio Suite...", flush=True)
+    LOG.info(
+        "Vision expects %s markers, robot %d, goal %d, and corners %s clockwise from top left.",
+        vision.config.aruco_dict, vision.config.robot_marker_id,
+        vision.config.goal_marker_id, vision.config.corner_marker_ids,
+    )
+    LOG.info("Connecting to Thymio 2 Device Manager.")
     with ClientAsync() as client:
         # TDM polls for command acknowledgements on the event loop.
         client.DEFAULT_SLEEP = 0.01
-        try:
-            await asyncio.wait_for(client.wait_for_node(node_id=args.robot_id), timeout=STARTUP_TIMEOUT_S)
-            candidates = list(client.filter_nodes(client.nodes, node_id=args.robot_id))
-            if len(candidates) != 1:
-                ids = ", ".join(node.id_str for node in candidates)
-                raise RuntimeError(f"Select one Thymio with --robot-id. Detected IDs: {ids}")
-            selected = candidates[0]
-            if selected.status != client.NODE_STATUS_AVAILABLE:
-                await asyncio.wait_for(
-                    client.wait_for_status_set({client.NODE_STATUS_AVAILABLE}, node_id=selected.id_str),
-                    timeout=STARTUP_TIMEOUT_S,
-                )
-            node = await asyncio.wait_for(selected.lock(), timeout=STARTUP_TIMEOUT_S)
-        except TimeoutError as error:
-            raise RuntimeError("Could not lock a Thymio. Check Thymio Suite and the robot connection.") from error
+        LOG.info("Waiting up to %g s for %s.", STARTUP_TIMEOUT_S, args.robot_id or "a Thymio to appear")
+        await wait_for_robot(
+            client.wait_for_node(node_id=args.robot_id), STARTUP_TIMEOUT_S,
+            "discovering a Thymio in Device Manager",
+        )
+        candidates = list(client.filter_nodes(client.nodes, node_id=args.robot_id))
+        if len(candidates) != 1:
+            ids = ", ".join(node.id_str for node in candidates)
+            raise RuntimeError(f"Select one Thymio with --robot-id. Detected IDs: {ids}")
+        selected = candidates[0]
+        LOG.info("Discovered Thymio %s with node status %s.", selected.id_str, selected.status)
+        if selected.status != client.NODE_STATUS_AVAILABLE:
+            LOG.info("Waiting for Thymio %s to become available.", selected.id_str)
+            await wait_for_robot(
+                client.wait_for_status_set({client.NODE_STATUS_AVAILABLE}, node_id=selected.id_str),
+                STARTUP_TIMEOUT_S, "waiting for the Thymio to become available",
+            )
+        LOG.info("Locking Thymio %s.", selected.id_str)
+        node = await wait_for_robot(selected.lock(), STARTUP_TIMEOUT_S, "locking the Thymio")
 
         with node:
             robot = ThymioDriver(node)
             camera = None
             try:
-                await asyncio.wait_for(robot.stop(), timeout=MOTOR_TIMEOUT_S)
-                await asyncio.wait_for(robot.start(), timeout=STARTUP_TIMEOUT_S)
-                await asyncio.wait_for(node.wait_for_variables({"prox.horizontal"}), timeout=STARTUP_TIMEOUT_S)
-                print(f"Thymio connected ({node.id_str}). Opening camera {args.camera}.", flush=True)
+                LOG.info("Thymio locked. Sending the initial motor stop.")
+                await wait_for_robot(robot.stop(), MOTOR_TIMEOUT_S, "sending the initial motor stop")
+                LOG.info("Waiting for wheel speed feedback.")
+                await wait_for_robot(robot.start(), STARTUP_TIMEOUT_S, "waiting for wheel speed feedback")
+                LOG.info("Waiting for horizontal proximity readings.")
+                await wait_for_robot(
+                    node.wait_for_variables({"prox.horizontal"}), STARTUP_TIMEOUT_S,
+                    "waiting for horizontal proximity readings",
+                )
+                LOG.info("Thymio sensors are ready. Opening camera %d.", args.camera)
                 camera = Camera(args.camera)
                 camera.start()
                 await run(robot, client, camera, vision)
             finally:
                 try:
-                    await asyncio.wait_for(robot.stop(), timeout=MOTOR_TIMEOUT_S)
+                    LOG.info("Stopping the Thymio before releasing the connection.")
+                    await wait_for_robot(robot.stop(), MOTOR_TIMEOUT_S, "sending the shutdown motor stop")
+                    LOG.info("Shutdown motor stop acknowledged.")
                 except Exception as error:
-                    print(f"Could not confirm Thymio stop: {error or type(error).__name__}", file=sys.stderr)
+                    LOG.error("Could not confirm Thymio stop. %s", error, exc_info=LOG.isEnabledFor(logging.DEBUG))
                 finally:
                     if camera is not None:
                         camera.close()
@@ -446,6 +520,7 @@ def parse_args() -> argparse.Namespace:
     defaults = VisionConfig()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--camera", type=int, default=0, help="OpenCV camera index (default: 0)")
+    parser.add_argument("--debug", action="store_true", help="include sensor diagnostics and error tracebacks")
     parser.add_argument("--robot-id", help="Thymio node ID, required if multiple robots are connected")
     parser.add_argument("--arena-cm", type=float, nargs=2, default=defaults.map_size_cm, metavar=("WIDTH", "HEIGHT"))
     parser.add_argument("--aruco-dict", default=defaults.aruco_dict, help=f"Default: {defaults.aruco_dict}")
@@ -459,9 +534,16 @@ def parse_args() -> argparse.Namespace:
 
 
 if __name__ == "__main__":
+    args = parse_args()
+    logging.basicConfig(
+        level=logging.DEBUG if args.debug else logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(message)s",
+        datefmt="%H:%M:%S",
+    )
     try:
-        asyncio.run(main(parse_args()))
+        asyncio.run(main(args))
     except KeyboardInterrupt:
-        pass
+        LOG.info("Interrupted by Ctrl+C.")
     except Exception as error:
-        raise SystemExit(str(error) or type(error).__name__) from None
+        LOG.error("Run failed. %s", str(error) or type(error).__name__, exc_info=args.debug)
+        raise SystemExit(1) from None
