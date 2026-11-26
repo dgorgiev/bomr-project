@@ -18,15 +18,16 @@ import numpy as np
 from tdmclient import ClientAsync
 
 from src import navigation as nav
-from src.kalman import PoseEKF
+from src.kalman import PoseEKF, UpdateStatus
 from src.motion_control import Mode as MotionMode
-from src.motion_control import MotionCommand, MotionConfig, MotionController, Pose, ThymioDriver
+from src.motion_control import MotionCommand, MotionController, Pose, ThymioDriver
 from src.navigation_local import LocalNavConfig
 from src.vision import Image, Vision, VisionConfig, VisionResult
 
 CONTROL_PERIOD_S = 0.05
 CAMERA_POSE_TIMEOUT_S = 0.4
 MOTOR_TIMEOUT_S = 0.5
+WAYPOINT_TOLERANCE_MM = 5.0
 STARTUP_TIMEOUT_S = 8.0
 STATUS_LOG_PERIOD_S = 5.0
 LOG = logging.getLogger(__name__)
@@ -94,6 +95,24 @@ class Camera:
             device.release()
 
 
+class AcknowledgedThymioDriver(ThymioDriver):
+    """Check that Device Manager accepts each motor command."""
+
+    async def apply(self, cmd: MotionCommand) -> None:
+        await self._set_targets(cmd.left, cmd.right)
+
+    async def stop(self) -> None:
+        await self._set_targets(0, 0)
+
+    async def _set_targets(self, left: int, right: int) -> None:
+        reply = await self.node.set_variables({
+            "motor.left.target": [left],
+            "motor.right.target": [right],
+        })
+        if reply is not None:
+            raise RuntimeError(f"Thymio rejected motor targets ({left}, {right}): {reply}")
+
+
 class Mission:
     """Fuse robot feedback, plan one route per scan, and gate motor commands."""
 
@@ -105,15 +124,13 @@ class Mission:
             enter_threshold=1800,
             exit_threshold=900,
             clear_samples=3,
-            waypoint_tolerance_px=0.010 / resolution,
+            waypoint_tolerance_px=WAYPOINT_TOLERANCE_MM / self.mm_per_px,
             resolution_m=resolution,
             avoid_speed_m_s=0.04,
             avoid_turn_rad_s=0.8,
             lookahead_s=0.35,
         )
-        # Navigation owns waypoint advancement. Keep the controller's stop radius
-        # below the navigation tolerance when tracking a single waypoint.
-        self.controller = MotionController(MotionConfig(goal_radius=5.0))
+        self.controller = MotionController()
         self.nav_state = nav.NavigationState()
         self.filter: PoseEKF | None = None
         self.last_pose_at: float | None = None
@@ -125,17 +142,20 @@ class Mission:
         self.driving = False
         self.mode = nav.Mode.ARRET
         self.status = "Waiting for the camera."
+        self._last_nav_decision: tuple[nav.Mode, int, nav.Cell | None, str | None] | None = None
 
     def _tracking_is_fresh(self, now: float) -> bool:
         return self.last_pose_at is not None and now - self.last_pose_at <= CAMERA_POSE_TIMEOUT_S
 
     def _stop_for_map_change(self, reason: str) -> None:
-        self.driving = False
+        self.pause()
         # Retain the grid so the app waits for an explicit Rescan.
         self.waypoints = None
+        self.target = None
+        self.controller.set_path(())
         self.status = reason
 
-    def _observe(self, result: VisionResult, captured_at: float) -> Pose | None:
+    def _observe(self, result: VisionResult) -> Pose | None:
         error_cm = result.calibration_error_cm
         if self.planning_grid is not None and error_cm is not None and error_cm > self.vision.config.calib_warn_cm:
             self._stop_for_map_change("Camera calibration shifted. Rescan the arena.")
@@ -157,33 +177,37 @@ class Mission:
                     self.status = f"Waiting for robot marker {self.vision.config.robot_marker_id}."
             return None
 
-        self.last_pose_at = captured_at
-        if self.planning_grid is None:
-            if result.goal_xy is None:
-                self.status = f"Waiting for goal marker {self.vision.config.goal_marker_id}."
-            elif result.raw_grid is not None:
-                height, width = result.raw_grid.shape
-                self.route_start = min(round(robot.x), width - 1), min(round(robot.y), height - 1)
-                self.goal = result.goal_xy
-                LOG.info(
-                    "Planning route from %s to %s on the %d × %d arena grid.",
-                    self.route_start, self.goal, width, height,
-                )
-                planned_at = monotonic()
-                self.planning_grid, self.waypoints = nav.prepare_route(
-                    result.raw_grid.tolist(), self.route_start, self.goal,
-                    resolution_m=self.vision.resolution_m,
-                )
-                self.status = (
-                    "Route ready. Press Start." if self.waypoints
-                    else "No clear route between the robot and goal. Rescan after adjusting the arena."
-                )
-                LOG.info(
-                    "Route search produced %d waypoints in %.2f s.",
-                    len(self.waypoints or ()), monotonic() - planned_at,
-                )
-
         return robot.x * self.mm_per_px, -robot.y * self.mm_per_px, robot.heading_rad
+
+    def _plan(self, result: VisionResult) -> None:
+        goal = result.goal_xy or self.goal
+        if goal is None:
+            self.status = f"Waiting for goal marker {self.vision.config.goal_marker_id}."
+            return
+        robot = result.robot_pose
+        if result.raw_grid is None or robot is None:
+            return
+        height, width = result.raw_grid.shape
+        self.route_start = min(round(robot.x), width - 1), min(round(robot.y), height - 1)
+        self.goal = goal
+        LOG.info(
+            "Planning route from %s to %s on the %d × %d arena grid.",
+            self.route_start, goal, width, height,
+        )
+        planned_at = monotonic()
+        self.planning_grid, self.waypoints = nav.prepare_route(
+            result.raw_grid.tolist(), self.route_start, goal,
+            resolution_m=self.vision.resolution_m,
+        )
+        self.controller.set_path([self._waypoint_mm(waypoint) for waypoint in self.waypoints or ()])
+        self.status = (
+            "Route ready. Press Start." if self.waypoints
+            else "No clear route between the robot and goal. Rescan after adjusting the arena."
+        )
+        LOG.info(
+            "Route search produced %d waypoints in %.2f s.",
+            len(self.waypoints or ()), monotonic() - planned_at,
+        )
 
     def _start(self) -> None:
         if not self.waypoints or self.nav_state.terminal_request is not None:
@@ -199,6 +223,27 @@ class Mission:
         if self.driving:
             self.status = "Paused. Press Start to resume."
         self.driving = False
+        self._last_nav_decision = None
+        self.controller.step(None, 0.0)
+
+    def _log_navigation_decision(
+        self, request: nav.MotionRequest, index: int, pose: nav.PosePixels, proximity: list[int],
+    ) -> None:
+        decision = request.mode, index, request.waypoint_xy, request.reason
+        if decision == self._last_nav_decision:
+            return
+        self._last_nav_decision = decision
+
+        LOG.info(
+            "Navigation %s at (%.1f, %.1f) px. Route index %d. Target %s. Front proximity %d (trigger %d). %s",
+            request.mode.name, pose.x, pose.y, index + 1, request.waypoint_xy,
+            max(proximity[:5]), self.nav_config.enter_threshold, request.reason or "",
+        )
+        if request.velocity is not None:
+            LOG.info(
+                "Navigation requested forward %.0f mm/s and turn %+.2f rad/s.",
+                request.velocity.forward_m_s * 1000, request.velocity.turn_rad_s,
+            )
 
     def update(
         self,
@@ -210,33 +255,54 @@ class Mission:
         *,
         start_requested: bool,
     ) -> MotionCommand | None:
-        measurement = self._observe(observation, captured_at) if observation is not None else None
+        measurement = self._observe(observation) if observation is not None else None
+        update_status = UpdateStatus.NO_MEASUREMENT
         if self.filter is None:
             if measurement is not None:
-                self.filter = PoseEKF(measurement)
+                self.filter = PoseEKF(measurement, captured_at=captured_at)
+                update_status = UpdateStatus.ACCEPTED
         else:
             v, omega = self.controller.wheels_to_unicycle(*wheels)
-            self.filter.step(v, omega, dt, measurement)
+            update_status = self.filter.step(v, omega, dt, measurement, captured_at=captured_at)
+
+        if update_status in (UpdateStatus.ACCEPTED, UpdateStatus.KIDNAPPED):
+            self.last_pose_at = captured_at
+        if update_status is UpdateStatus.KIDNAPPED and self.waypoints is not None:
+            self.pause()
+            self.planning_grid = None
+            self.waypoints = None
+            self.route_start = None
+            self.target = None
+            self.controller.set_path(())
+            self.nav_state = nav.NavigationState()
+            self.status = "Camera confirmed a pose jump. Paused to replan."
+            return None
+        if update_status is UpdateStatus.ACCEPTED and observation is not None and self.planning_grid is None:
+            self._plan(observation)
 
         if start_requested:
             self._start()
         if not self.driving:
             return None
         if not self._tracking_is_fresh(monotonic()):
-            self.driving = False
+            self.pause()
             self.status = "Robot pose lost. Restore the camera view and press Start."
             return None
 
         assert self.filter is not None and self.planning_grid is not None and self.waypoints is not None
         pose = self.filter.pose
         x, y, heading = pose
+        pose_px = nav.PosePixels(x / self.mm_per_px, -y / self.mm_per_px, heading)
         request = nav.step_navigation(
-            self.nav_state, nav.PosePixels(x / self.mm_per_px, -y / self.mm_per_px, heading),
-            proximity, self.waypoints, self.planning_grid, self.nav_config,
+            self.nav_state, pose_px, proximity, self.waypoints, self.planning_grid, self.nav_config,
+            advance_waypoints=False,
         )
         self.mode = request.mode
+        index = request.waypoint_index
+        route_index = self.nav_state.waypoint_index if index is None else index
+        self._log_navigation_decision(request, route_index, pose_px, proximity)
         if request.mode in (nav.Mode.ARRET, nav.Mode.ARRIVE):
-            self.driving = False
+            self.pause()
             self.status = (
                 "Goal reached. Rescan for a new route." if request.mode is nav.Mode.ARRIVE
                 else f"{request.reason or 'Navigation stopped.'} Rescan to replan."
@@ -244,33 +310,72 @@ class Mission:
             return None
 
         if request.velocity is not None:
-            self.target = None
+            self.target = self.waypoints[index] if index is not None else None
             velocity = request.velocity
+            # Convert the exact velocity that local navigation checked.
+            self.controller.step(None, 0.0)
+            self.controller.mode = MotionMode.OVERRIDE
             left, right = self.controller.unicycle_to_wheels(
                 velocity.forward_m_s * 1000, velocity.turn_rad_s,
             )
-            return MotionCommand(left, right, MotionMode.TRACK, self.nav_state.waypoint_index)
+            return MotionCommand(left, right, MotionMode.OVERRIDE, route_index)
 
-        assert request.waypoint_xy is not None
-        if request.waypoint_xy != self.target:
-            self.target = request.waypoint_xy
-            wx, wy = self.target
-            self.controller.set_path([(wx * self.mm_per_px, -wy * self.mm_per_px)])
+        assert request.waypoint_xy is not None and index is not None
+        if self.controller.index != index or self.controller.mode is MotionMode.OVERRIDE:
+            # Navigation can pick a new route entry after a detour.
+            self.controller.index = index
+            self.controller.mode = MotionMode.TRACK
+            self.controller._segment_start = None
         command = self.controller.step(pose, dt)
-        if command.mode is MotionMode.FINISHED:
-            self.driving = False
-            self.status = "Stopped at a waypoint without a clear onward segment. Rescan to replan."
-            self.waypoints = None
+        if self.controller.finished:
+            self.mode = nav.Mode.ARRIVE
+            self.target = self.waypoints[-1]
+            self.nav_state.terminal_request = nav.MotionRequest(nav.Mode.ARRIVE, waypoint_index=len(self.waypoints) - 1)
+            self.pause()
+            self.status = "Goal reached. Rescan for a new route."
             return None
+
+        target = self.waypoints[command.waypoint_index]
+        self.target = target
+        position = pose_px.x, pose_px.y
+        blocker = nav._segment_blocker(position, target, self.planning_grid)
+        if blocker is not None:
+            reason = f"The segment to waypoint {target} hits blocked map cell {blocker}."
+            self.mode = nav.Mode.ARRET
+            self.nav_state.terminal_request = nav.MotionRequest(nav.Mode.ARRET, reason=reason)
+            self.nav_state.detour = None
+            self.pause()
+            self.status = f"{reason} Rescan to replan."
+            return None
+        if command.waypoint_index != index:
+            LOG.info("Motion control advanced to waypoint %d. Target %s.", command.waypoint_index + 1, target)
+        if self.nav_state.detour is None or command.waypoint_index != index:
+            self.nav_state.waypoint_index = command.waypoint_index
+            self.nav_state.detour = None
         return command
+
+    def _waypoint_mm(self, waypoint: nav.Cell) -> tuple[float, float]:
+        x, y = waypoint
+        return x * self.mm_per_px, -y * self.mm_per_px
 
 
 class Preview:
     """Display the raw camera, annotated arena, and clickable controls."""
 
+    ROBOT_COLOR = (255, 200, 50)
+    OBSTACLE_COLOR = (65, 70, 245)
+    CLEARANCE_COLOR = (235, 105, 35)
+    WAYPOINT_COLOR = (95, 220, 105)
+    TARGET_COLOR = (55, 240, 255)
+    GOAL_COLOR = (220, 105, 245)
+
     def __init__(self) -> None:
         self._action: str | None = None
         self._checks_visibility = False
+        self._raw_grid: Image | None = None
+        self._planning_grid: nav.Grid | None = None
+        self._obstacles: np.ndarray | None = None
+        self._clearance: np.ndarray | None = None
         cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
         cv2.setMouseCallback(WINDOW, self._mouse)
 
@@ -307,7 +412,7 @@ class Preview:
         cv2.putText(image, text, point, cv2.FONT_HERSHEY_SIMPLEX, size, (240, 240, 240), 1, cv2.LINE_AA)
 
     def show(self, raw: Image | None, result: VisionResult | None, mission: Mission) -> None:
-        canvas = np.full((425, 940, 3), (30, 27, 24), dtype=np.uint8)
+        canvas = np.full((458, 940, 3), (30, 27, 24), dtype=np.uint8)
         for index, (label, color) in enumerate(zip(
             BUTTONS, ((75, 116, 36), (51, 58, 154), (103, 78, 49), (66, 62, 58)), strict=True,
         )):
@@ -317,9 +422,25 @@ class Preview:
         self._text(canvas, "G Start  |  S Stop  |  R Rescan  |  Q Quit", (450, 34), 0.48)
         self._panel(canvas, 12, "Raw camera", raw)
         self._panel(canvas, 476, "Rectified arena", self._arena(result, mission))
+        self._legend(canvas, mission)
         status = f"Driving  |  {mission.mode.name}" if mission.driving else mission.status
-        self._text(canvas, status, (12, 410))
+        self._text(canvas, status, (12, 446))
         cv2.imshow(WINDOW, canvas)
+
+    def _legend(self, canvas: Image, mission: Mission) -> None:
+        tolerance_mm = mission.nav_config.waypoint_tolerance_px * mission.mm_per_px
+        robot_radius_mm = nav.DEFAULT_ROBOT_RADIUS_M * 1000
+        entries = (
+            (476, 404, f"Robot radius {robot_radius_mm:g} mm", self.ROBOT_COLOR),
+            (630, 404, "Fixed obstacle", self.OBSTACLE_COLOR),
+            (784, 404, f"Collision zone {robot_radius_mm:g} mm", self.CLEARANCE_COLOR),
+            (476, 423, f"Waypoint ({tolerance_mm:g} mm)", self.WAYPOINT_COLOR),
+            (630, 423, "Active waypoint", self.TARGET_COLOR),
+            (784, 423, "Goal", self.GOAL_COLOR),
+        )
+        for x, y, label, color in entries:
+            cv2.rectangle(canvas, (x, y - 9), (x + 9, y), color, cv2.FILLED)
+            self._text(canvas, label, (x + 16, y), 0.4)
 
     def _panel(self, canvas: Image, left: int, title: str, image: Image | None) -> None:
         self._text(canvas, title, (left, 70))
@@ -332,29 +453,61 @@ class Preview:
             x, y = (panel.shape[1] - w) // 2, (panel.shape[0] - h) // 2
             panel[y:y + h, x:x + w] = cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA)
 
-    @staticmethod
-    def _arena(result: VisionResult | None, mission: Mission) -> Image | None:
+    def _shade_obstacles(self, image: Image, raw_grid: Image | None, planning_grid: nav.Grid | None) -> None:
+        if raw_grid is not self._raw_grid or planning_grid is not self._planning_grid:
+            self._raw_grid, self._planning_grid = raw_grid, planning_grid
+            self._obstacles = raw_grid != 0 if raw_grid is not None else None
+            self._clearance = np.asarray(planning_grid, dtype=bool) if planning_grid is not None else None
+            if self._clearance is not None and self._obstacles is not None:
+                self._clearance = self._clearance & ~self._obstacles
+
+        for mask, color, opacity in (
+            (self._clearance, self.CLEARANCE_COLOR, 0.55),
+            (self._obstacles, self.OBSTACLE_COLOR, 0.65),
+        ):
+            if mask is not None:
+                image[mask] = (1 - opacity) * image[mask] + opacity * np.array(color)
+
+    def _arena(self, result: VisionResult | None, mission: Mission) -> Image | None:
         if result is None or result.top_view is None:
             return None
         image = result.top_view.copy()
-        if result.raw_grid is not None:
-            occupied = result.raw_grid != 0
-            image[occupied] = (image[occupied] // 2) + (15, 35, 100)
-        if mission.waypoints and mission.route_start is not None:
-            route = np.array([mission.route_start, *mission.waypoints], dtype=np.int32)
-            cv2.polylines(image, [route], False, (60, 215, 255), 2, cv2.LINE_AA)
-        goal = result.goal_xy or mission.goal
+        self._shade_obstacles(image, result.raw_grid, mission.planning_grid)
+        waypoints = mission.waypoints or []
+        if waypoints and mission.route_start is not None:
+            route = np.array([mission.route_start, *waypoints], dtype=np.int32)
+            cv2.polylines(image, [route], False, (235, 235, 235), 1, cv2.LINE_AA)
+
+        goal = mission.goal if waypoints else result.goal_xy or mission.goal
+        tolerance_px = max(1, round(mission.nav_config.waypoint_tolerance_px))
+        for waypoint in waypoints:
+            if waypoint != goal:
+                active = waypoint == mission.target
+                color = self.TARGET_COLOR if active else self.WAYPOINT_COLOR
+                cv2.circle(image, waypoint, tolerance_px, color, 2 if active else 1, cv2.LINE_AA)
         if goal is not None:
-            cv2.drawMarker(image, goal, (45, 70, 245), cv2.MARKER_CROSS, 15, 2, cv2.LINE_AA)
+            cv2.circle(image, goal, tolerance_px, self.GOAL_COLOR, 2, cv2.LINE_AA)
+            center_color = self.TARGET_COLOR if goal == mission.target else self.GOAL_COLOR
+            cv2.circle(image, goal, 2, center_color, cv2.FILLED, cv2.LINE_AA)
+
         if mission.filter is not None:
             x, y, heading = mission.filter.pose
-            cx, cy = round(x / mission.mm_per_px), round(-y / mission.mm_per_px)
-            dx, dy = 18 * cos(heading), -18 * sin(heading)
-            cv2.arrowedLine(image, (cx, cy), (round(cx + dx), round(cy + dy)), (255, 150, 50), 2, cv2.LINE_AA)
+            self._draw_robot(image, x / mission.mm_per_px, -y / mission.mm_per_px, heading, mission)
+        elif result.robot_pose is not None:
+            pose = result.robot_pose
+            self._draw_robot(image, pose.x, pose.y, pose.heading_rad, mission)
         return image
 
+    def _draw_robot(self, image: Image, x: float, y: float, heading: float, mission: Mission) -> None:
+        radius = max(1, round(nav.DEFAULT_ROBOT_RADIUS_M * 1000 / mission.mm_per_px))
+        center = round(x), round(y)
+        nose = round(x + radius * cos(heading)), round(y - radius * sin(heading))
+        cv2.circle(image, center, radius, self.ROBOT_COLOR, 1, cv2.LINE_AA)
+        cv2.arrowedLine(image, center, nose, self.ROBOT_COLOR, 2, cv2.LINE_AA)
+        cv2.circle(image, center, 2, self.ROBOT_COLOR, cv2.FILLED, cv2.LINE_AA)
 
-async def run(robot: ThymioDriver, client: ClientAsync, camera: Camera, vision: Vision) -> None:
+
+async def run(robot: AcknowledgedThymioDriver, client: ClientAsync, camera: Camera, vision: Vision) -> None:
     LOG.info("Opening the camera preview.")
     mission = Mission(vision)
     preview = Preview()
@@ -390,7 +543,7 @@ async def run(robot: ThymioDriver, client: ClientAsync, camera: Camera, vision: 
         if robot.node.status != client.NODE_STATUS_READY:
             raise RuntimeError("Lost the Thymio connection.")
         wheels = robot.measured_speeds()
-        proximity = robot.node.var.get("prox.horizontal")
+        proximity = robot.prox()
         if proximity is None or len(proximity) != 7 or not all(isfinite(v) for v in (*wheels, *proximity)):
             raise RuntimeError("The Thymio did not provide valid wheel and proximity readings.")
 
@@ -420,11 +573,12 @@ async def run(robot: ThymioDriver, client: ClientAsync, camera: Camera, vision: 
         elif motors_active:
             await wait_for_robot(robot.stop(), MOTOR_TIMEOUT_S, "stopping the motors")
             motors_active = False
+            LOG.info("Motor stop acknowledged.")
 
         status = mission.status
         if command is not None:
             status = (
-                f"Driving {mission.mode.name}, waypoint {mission.nav_state.waypoint_index + 1}/"
+                f"Driving {mission.mode.name}, waypoint {command.waypoint_index + 1}/"
                 f"{len(mission.waypoints or ())}, controller {command.mode.name}."
             )
         if status != last_status or now >= next_status_log:
@@ -486,17 +640,14 @@ async def main(args: argparse.Namespace) -> None:
         node = await wait_for_robot(selected.lock(), STARTUP_TIMEOUT_S, "locking the Thymio")
 
         with node:
-            robot = ThymioDriver(node)
+            robot = AcknowledgedThymioDriver(node)
             camera = None
             try:
                 LOG.info("Thymio locked. Sending the initial motor stop.")
                 await wait_for_robot(robot.stop(), MOTOR_TIMEOUT_S, "sending the initial motor stop")
-                LOG.info("Waiting for wheel speed feedback.")
-                await wait_for_robot(robot.start(), STARTUP_TIMEOUT_S, "waiting for wheel speed feedback")
-                LOG.info("Waiting for horizontal proximity readings.")
+                LOG.info("Waiting for wheel speed and horizontal proximity feedback.")
                 await wait_for_robot(
-                    node.wait_for_variables({"prox.horizontal"}), STARTUP_TIMEOUT_S,
-                    "waiting for horizontal proximity readings",
+                    robot.start(), STARTUP_TIMEOUT_S, "waiting for wheel speed and proximity feedback",
                 )
                 LOG.info("Thymio sensors are ready. Opening camera %d.", args.camera)
                 camera = Camera(args.camera)

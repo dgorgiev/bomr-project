@@ -114,8 +114,8 @@ def start_local_avoidance(
 
 def _avoidance_velocity(
     front: int, flank: int, sign: int, course_error: float, config: LocalNavConfig,
-) -> Velocity:
-    """Choose a motion from the central sensors and the sensor facing the box.
+) -> tuple[Velocity, str]:
+    """Choose a motion and explain which sensor condition caused it.
 
     The sign selects the detour side. The course error is the turn needed
     to return to the original heading once the box is clear.
@@ -123,21 +123,23 @@ def _avoidance_velocity(
     speed, turn = config.avoid_speed_m_s, config.avoid_turn_rad_s
     # Turn in place when the box is ahead. Follow its edge when it is beside us.
     if front >= config.enter_threshold:
-        return Velocity(0, sign * turn)
+        return Velocity(0, sign * turn), "Turning in place because the centre sensors see an obstacle ahead"
     if flank >= config.enter_threshold:
         # Slow down and turn away when the box is very close.
-        return Velocity(speed / 2, sign * turn / 2)
+        return Velocity(speed / 2, sign * turn / 2), "Slowing and steering away from a close side obstacle"
     if flank > config.exit_threshold:
         # Above the midpoint, steer away from the box. Below it, steer
         # back toward the edge. Dividing by the span scales the correction.
         midpoint = (config.enter_threshold + config.exit_threshold) / 2
         span = config.enter_threshold - config.exit_threshold
-        return Velocity(speed, sign * turn * (flank - midpoint) / span)
+        return Velocity(speed, sign * turn * (flank - midpoint) / span), "Following the edge of the obstacle"
     # When the box leaves the sensors' view, steer toward the original heading.
-    return Velocity(speed, max(-turn / 2, min(turn / 2, course_error)))
+    return Velocity(speed, max(-turn / 2, min(turn / 2, course_error))), "Steering back toward the route heading"
 
 
-def _aim_at_rejoin_point(pose: PosePixels, target: Cell, config: LocalNavConfig) -> MotionRequest:
+def _aim_at_rejoin_point(
+    pose: PosePixels, target: Cell, waypoint_index: int, config: LocalNavConfig,
+) -> MotionRequest:
     # Face the rejoin point first so the sensors can check the way ahead.
     if not _waypoint_reached(pose, target, config.waypoint_tolerance_px):
         heading = atan2(pose.y - target[1], target[0] - pose.x)
@@ -145,8 +147,14 @@ def _aim_at_rejoin_point(pose: PosePixels, target: Cell, config: LocalNavConfig)
         if abs(error) > config.rejoin_heading_tolerance_rad:
             limit = config.avoid_turn_rad_s
             turn = max(-limit, min(limit, 2 * error))
-            return MotionRequest(Mode.REJOINDRE, velocity=Velocity(0, turn))
-    return MotionRequest(Mode.REJOINDRE, waypoint_xy=target)
+            return MotionRequest(
+                Mode.REJOINDRE, velocity=Velocity(0, turn), reason=f"Aligning with rejoin waypoint {target}",
+                waypoint_index=waypoint_index,
+            )
+    return MotionRequest(
+        Mode.REJOINDRE, waypoint_xy=target, reason="Following a clear segment back to the route",
+        waypoint_index=waypoint_index,
+    )
 
 
 def step_local_navigation(
@@ -170,7 +178,7 @@ def step_local_navigation(
                 return MotionRequest(Mode.ARRET, reason="Le segment de reprise est bloqué sur la carte.")
             if _waypoint_reached(pose, target, config.waypoint_tolerance_px):
                 return state.rejoin_index
-            return _aim_at_rejoin_point(pose, target, config)
+            return _aim_at_rejoin_point(pose, target, state.rejoin_index, config)
         # Turning toward the rejoin point revealed the box again. Keep detouring.
         state.rejoin_index = None
         state.last_obstacle_progress_px = progress
@@ -199,14 +207,16 @@ def step_local_navigation(
                     continue
                 if _segment_is_clear(xy, target, planning_grid):
                     state.rejoin_index = i
-                    return _aim_at_rejoin_point(pose, target, config)
+                    return _aim_at_rejoin_point(pose, target, i, config)
     else:
         # Any reading above the clearance threshold breaks the streak.
         state.clear_count = 0
 
     course_error = _heading_error(heading, pose.heading_rad)
-    velocity = _avoidance_velocity(front, flank, sign, course_error, config)
+    velocity, reason = _avoidance_velocity(front, flank, sign, course_error, config)
     if not _detour_motion_is_clear(pose, velocity, planning_grid, config):
         # The sensors guide the detour. The grid still limits where it can go.
-        return MotionRequest(Mode.ARRET, reason="Le mouvement de détour touche la carte statique.")
-    return MotionRequest(Mode.EVITER, velocity=velocity)
+        return MotionRequest(
+            Mode.ARRET, reason=f"The inflated map blocks the requested detour. Detour decision was {reason.lower()}.",
+        )
+    return MotionRequest(Mode.EVITER, velocity=velocity, reason=reason)

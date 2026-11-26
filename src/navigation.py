@@ -21,20 +21,22 @@ Grid = Sequence[Sequence[int]]
 
 # Initial estimates. Measure these on the physical setup.
 DEFAULT_RESOLUTION_M = 0.002  # Metres per pixel in the rectified image.
-DEFAULT_ROBOT_RADIUS_M = 0.08  # Metres from the tracked point to the farthest edge.
-DEFAULT_SAFETY_MARGIN_M = 0.02  # Extra clearance for pose and tracking errors.
+DEFAULT_ROBOT_RADIUS_M = 0.06  # Metres from the tracked point to the farthest edge.
+DEFAULT_SAFETY_MARGIN_M = 0.04  # Extra clearance at generated waypoints.
+WAYPOINT_MARGIN_STEP_PENALTY = 8
 
 
 def prepare_map(
     raw_grid: Grid, *,
     resolution_m: float = DEFAULT_RESOLUTION_M,
     robot_radius_m: float = DEFAULT_ROBOT_RADIUS_M,
-    safety_margin_m: float = DEFAULT_SAFETY_MARGIN_M,
+    safety_margin_m: float = 0.0,
 ) -> list[list[int]]:
     """Build a new map where 1 means the robot's centre cannot go there.
 
     The input map marks the obstacles themselves. This map also blocks
-    nearby pixels to account for the robot's size and tracking error.
+    nearby pixels to account for the robot's footprint. Pass a positive
+    safety margin to ask for a stricter grid for waypoint placement.
     """
     height, width = len(raw_grid), len(raw_grid[0])
 
@@ -68,10 +70,13 @@ def prepare_map(
     return grid
 
 
-def astar(planning_grid: Grid, start_cell: Cell, goal_cell: Cell) -> list[Cell] | None:
-    """Return the shortest four-neighbor path, including the start and goal.
+def astar(
+    planning_grid: Grid, start_cell: Cell, goal_cell: Cell, *, buffered_grid: Grid | None = None,
+) -> list[Cell] | None:
+    """Return the lowest-cost four-neighbor path, including the start and goal.
 
-    Return None if either endpoint is blocked or the search finds no route.
+    Cells blocked only in the buffered grid cost more to enter. Return None
+    if either endpoint is blocked in the planning grid or no route exists.
     """
     sx, sy = start_cell
     gx, gy = goal_cell
@@ -103,7 +108,7 @@ def astar(planning_grid: Grid, start_cell: Cell, goal_cell: Cell) -> list[Cell] 
                 path.append(cell)
             return path[::-1]
 
-        # Each horizontal or vertical move adds one to the path cost.
+        # Charge extra for steps close to the collision boundary.
         x, y = cell
         for nx, ny in ((x + 1, y), (x, y + 1), (x - 1, y), (x, y - 1)):
             # Check the bounds before using the cells as Python indices.
@@ -112,6 +117,8 @@ def astar(planning_grid: Grid, start_cell: Cell, goal_cell: Cell) -> list[Cell] 
 
             neighbor = (nx, ny)
             new_cost = cost + 1
+            if buffered_grid is not None and buffered_grid[ny][nx]:
+                new_cost += WAYPOINT_MARGIN_STEP_PENALTY
             if new_cost < best_cost.get(neighbor, inf):
                 best_cost[neighbor] = new_cost
                 parents[neighbor] = cell
@@ -123,37 +130,46 @@ def astar(planning_grid: Grid, start_cell: Cell, goal_cell: Cell) -> list[Cell] 
     return None
 
 
-def _path_to_waypoints(path: list[Cell], planning_grid: Grid) -> list[Cell]:
-    """Shortcut the grid path with straight segments that have enough clearance."""
-    turns = []
+def _path_to_waypoints(
+    path: list[Cell], collision_grid: Grid, waypoint_grid: Grid, *, allow_margin_crossings: bool = False,
+) -> list[Cell] | None:
+    """Connect candidate points while preferring clearance along each leg.
 
-    # Keep only the points where the original A* path changes direction.
-    for i in range(1, len(path) - 1):
-        previous, current, following = path[i - 1:i + 2]
-        incoming_vertical = previous[0] == current[0]
-        outgoing_vertical = current[0] == following[0]
-        if incoming_vertical != outgoing_vertical:
-            turns.append(current)
-    turns.append(path[-1])
+    Intermediate waypoints must clear the waypoint margin. A leg may use
+    the detected-obstacle grid if an endpoint lies in the margin or the preferred
+    route could not be followed through a narrow passage.
+    """
+    candidates = [path[0]]
+    candidates.extend((x, y) for x, y in path[1:-1] if not waypoint_grid[y][x])
+    candidates.append(path[-1])
 
-    waypoints = []
-    anchor = path[0]
-    next_turn = 0
-
-    while next_turn < len(turns):
-        # Try the goal first, then work backwards to find a clear shortcut.
-        # If none fits, the next original turn is reachable along the A* path.
-        target = len(turns) - 1
-        while target > next_turn and not _segment_is_clear(
-            anchor, turns[target], planning_grid
-        ):
-            target -= 1
-
-        anchor = turns[target]
-        waypoints.append(anchor)
-        next_turn = target + 1
-
-    return waypoints
+    # Try the farthest visible candidate first. Backtrack if it leads to a dead end.
+    goal_index = len(candidates) - 1
+    route = [0]
+    dead_ends = set()
+    next_index = goal_index
+    while route:
+        anchor = route[-1]
+        if anchor == goal_index:
+            return [candidates[i] for i in route[1:]]
+        ax, ay = candidates[anchor]
+        while next_index > anchor:
+            tx, ty = candidates[next_index]
+            grid = (
+                collision_grid if allow_margin_crossings or waypoint_grid[ay][ax] or waypoint_grid[ty][tx]
+                else waypoint_grid
+            )
+            if next_index not in dead_ends and _segment_is_clear(
+                candidates[anchor], candidates[next_index], grid,
+            ):
+                route.append(next_index)
+                next_index = goal_index
+                break
+            next_index -= 1
+        else:
+            dead_ends.add(route.pop())
+            next_index = anchor - 1
+    return None
 
 
 def prepare_route(
@@ -162,26 +178,33 @@ def prepare_route(
     robot_radius_m: float = DEFAULT_ROBOT_RADIUS_M,
     safety_margin_m: float = DEFAULT_SAFETY_MARGIN_M,
 ) -> tuple[list[list[int]], list[Cell] | None]:
-    """Return the driving grid and waypoints planned with extra clearance.
-
-    Pass both returned values to step_navigation. The driving grid uses
-    the normal clearance for route following and local avoidance.
-    """
-    driving_grid = prepare_map(
+    """Plan with clearance and return only detected obstacles for live checks."""
+    collision_grid = [list(row) for row in raw_grid]
+    sx, sy = start_xy
+    gx, gy = goal_xy
+    if collision_grid[sy][sx] or collision_grid[gy][gx]:
+        return collision_grid, None
+    waypoint_grid = prepare_map(
         raw_grid, resolution_m=resolution_m,
         robot_radius_m=robot_radius_m, safety_margin_m=safety_margin_m,
     )
+    if _segment_is_clear(start_xy, goal_xy, waypoint_grid):
+        return collision_grid, [goal_xy]
 
-    # Plan turns 1 cm farther from obstacles so the next segment can be
-    # clear even when motion control stops a few millimetres before a waypoint.
-    route_grid = prepare_map(
-        raw_grid, resolution_m=resolution_m,
-        robot_radius_m=robot_radius_m, safety_margin_m=safety_margin_m + 0.01,
-    )
+    # Preserve the clearance found by A* when simplifying the planned path.
+    path = astar(waypoint_grid, start_xy, goal_xy)
+    if path is not None:
+        return collision_grid, _path_to_waypoints(path, collision_grid, waypoint_grid)
+    if _segment_is_clear(start_xy, goal_xy, collision_grid):
+        return collision_grid, [goal_xy]
 
-    path = astar(route_grid, start_xy, goal_xy)
-    waypoints = None if path is None else _path_to_waypoints(path, route_grid)
-    return driving_grid, waypoints
+    path = astar(collision_grid, start_xy, goal_xy, buffered_grid=waypoint_grid)
+    if path is None:
+        return collision_grid, None
+    waypoints = _path_to_waypoints(path, collision_grid, waypoint_grid)
+    if waypoints is None:
+        waypoints = _path_to_waypoints(path, collision_grid, waypoint_grid, allow_margin_crossings=True)
+    return collision_grid, waypoints
 
 
 def plan_global_path(
@@ -230,7 +253,8 @@ class MotionRequest:
     mode: Mode
     waypoint_xy: Cell | None = None
     velocity: Velocity | None = None
-    reason: str | None = None  # Explain a stop in the demo display.
+    reason: str | None = None  # Explain the navigation decision.
+    waypoint_index: int | None = None  # Index in the complete route.
 
 
 @dataclass
@@ -263,11 +287,14 @@ def _row_is_clear(grid: Grid, row: int, first_col: int, last_col: int) -> bool:
 def _segment_is_clear(
     start_xy: tuple[float, float], goal_xy: tuple[float, float], planning_grid: Grid
 ) -> bool:
-    """Check whether the robot's centre can travel straight between two points.
+    """Check whether a straight segment touches only free cells."""
+    return _segment_blocker(start_xy, goal_xy, planning_grid) is None
 
-    Use the inflated grid so every pixel touched by the line, including
-    at a corner, must be free.
-    """
+
+def _segment_blocker(
+    start_xy: tuple[float, float], goal_xy: tuple[float, float], planning_grid: Grid
+) -> Cell | None:
+    """Return a touched cell that is occupied or outside the planning grid."""
     x0, y0 = start_xy
     x1, y1 = goal_xy
     dx, dy = x1 - x0, y1 - y0
@@ -284,10 +311,15 @@ def _segment_is_clear(
             xa, xb = x0 + max(0, ta) * dx, x0 + min(1, tb) * dx
         left = ceil(min(xa, xb) - edge)
         right = floor(max(xa, xb) + edge)
-        if not _row_is_clear(planning_grid, row, left, right):
-            return False
-
-    return True
+        if not 0 <= row < len(planning_grid) or left < 0:
+            return left, row
+        row_cells = planning_grid[row]
+        if right >= len(row_cells):
+            return max(left, len(row_cells)), row
+        cells = row_cells[left:right + 1]
+        if any(cells):
+            return next(col for col, occupied in enumerate(cells, start=left) if occupied), row
+    return None
 
 
 def _finish(state: NavigationState, request: MotionRequest) -> MotionRequest:
@@ -299,37 +331,45 @@ def _finish(state: NavigationState, request: MotionRequest) -> MotionRequest:
 
 def _follow_route(
     state: NavigationState, pose: PosePixels, waypoints: Sequence[Cell],
-    planning_grid: Grid, tolerance_px: float,
+    planning_grid: Grid, tolerance_px: float, *, advance_waypoints: bool = True,
 ) -> MotionRequest:
     """Advance past reached waypoints and stop at the last one."""
     position = (pose.x, pose.y)
     while state.waypoint_index < len(waypoints):
         i = state.waypoint_index
         target = waypoints[i]
-        if _waypoint_reached(pose, target, tolerance_px):
+        hold_reason = None
+        if advance_waypoints and _waypoint_reached(pose, target, tolerance_px):
             if i + 1 == len(waypoints):
-                return _finish(state, MotionRequest(Mode.ARRIVE))
-            if _segment_is_clear(position, waypoints[i + 1], planning_grid):
+                return _finish(state, MotionRequest(Mode.ARRIVE, waypoint_index=i))
+            next_target = waypoints[i + 1]
+            blocker = _segment_blocker(position, next_target, planning_grid)
+            if blocker is None:
                 state.waypoint_index += 1
                 continue
+            hold_reason = f"The segment to next waypoint {next_target} hits blocked map cell {blocker}."
 
         # Keep the current waypoint if switching early would cut a corner.
-        if _segment_is_clear(position, target, planning_grid):
-            return MotionRequest(Mode.SUIVRE, waypoint_xy=target)
-        break
-
-    return _finish(state, MotionRequest(Mode.ARRET, reason="Segment global bloqué."))
+        blocker = _segment_blocker(position, target, planning_grid)
+        if blocker is None:
+            return MotionRequest(Mode.SUIVRE, waypoint_xy=target, reason=hold_reason, waypoint_index=i)
+        return _finish(state, MotionRequest(
+            Mode.ARRET, reason=f"The segment to current waypoint {target} hits blocked map cell {blocker}.",
+        ))
+    return _finish(state, MotionRequest(Mode.ARRET, reason="No waypoint remains on the route."))
 
 
 def step_navigation(
     state: NavigationState, pose: PosePixels, prox_horizontal: Sequence[int] | None,
     waypoints: Sequence[Cell] | None, planning_grid: Grid, config: LocalNavConfig,
+    *, advance_waypoints: bool = True,
 ) -> MotionRequest:
     """Follow the route or delegate a detour on each fresh sensor reading.
 
     Keep the same state, grid, and waypoints for the current route. Pass
     the latest pose and proximity readings on each call; None means the
-    proximity readings are unavailable.
+    proximity readings are unavailable. Set advance_waypoints=False when
+    the motion controller owns progress along the route.
     """
     if state.terminal_request is not None:
         return state.terminal_request
@@ -337,8 +377,10 @@ def step_navigation(
         return _finish(state, MotionRequest(Mode.ARRET, reason="Trajet ou mesures absents."))
 
     if state.detour is None:
-        request = _follow_route(state, pose, waypoints, planning_grid, config.waypoint_tolerance_px)
-
+        request = _follow_route(
+            state, pose, waypoints, planning_grid, config.waypoint_tolerance_px,
+            advance_waypoints=advance_waypoints,
+        )
         # A clear front lets the waypoint request go straight to motion control.
         if request.mode is not Mode.SUIVRE or _front_level(prox_horizontal) < config.enter_threshold:
             return request
@@ -362,4 +404,7 @@ def step_navigation(
 
     state.waypoint_index = result  # Local avoidance returns the waypoint it reached.
     state.detour = None
-    return _follow_route(state, pose, waypoints, planning_grid, config.waypoint_tolerance_px)
+    return _follow_route(
+        state, pose, waypoints, planning_grid, config.waypoint_tolerance_px,
+        advance_waypoints=advance_waypoints,
+    )
