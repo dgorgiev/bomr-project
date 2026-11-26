@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 Cell = tuple[int, int]
 Grid = Sequence[Sequence[int]]
+
 # Initial estimates. Measure these on the physical setup.
 DEFAULT_RESOLUTION_M = 0.002  # Metres per pixel in the rectified image.
 DEFAULT_ROBOT_RADIUS_M = 0.08  # Metres from the tracked point to the farthest edge.
@@ -36,8 +37,10 @@ def prepare_map(
     nearby pixels to account for the robot's size and tracking error.
     """
     height, width = len(raw_grid), len(raw_grid[0])
+
     # Convert the clearance from metres to pixels and round up.
     pad = ceil((robot_radius_m + safety_margin_m) / resolution_m)
+
     # Only the interior is filled below, so the border keeps its clearance.
     grid = [[1] * width for _ in range(height)]
     if 2 * pad >= min(height, width):
@@ -57,9 +60,11 @@ def prepare_map(
         top, bottom = sums[y - pad], sums[y + pad + 1]
         for x in range(pad, width - pad):
             left, right = x - pad, x + pad + 1
+
             # Add back the top-left overlap because it was subtracted twice.
             count = bottom[right] - top[right] - bottom[left] + top[left]
             grid[y][x] = int(count > 0)
+
     return grid
 
 
@@ -70,12 +75,14 @@ def astar(planning_grid: Grid, start_cell: Cell, goal_cell: Cell) -> list[Cell] 
     """
     sx, sy = start_cell
     gx, gy = goal_cell
+
     # A free pixel in the raw map can be blocked after adding clearance.
     if planning_grid[sy][sx] or planning_grid[gy][gx]:
         return None
 
     height, width = len(planning_grid), len(planning_grid[0])
     start_h = abs(gx - sx) + abs(gy - sy)
+
     # Heap entries are (f, h, g, cell). g is the route cost so far and
     # h is the Manhattan distance to the goal, ignoring obstacles.
     frontier = [(start_h, start_h, 0, start_cell)]
@@ -86,6 +93,7 @@ def astar(planning_grid: Grid, start_cell: Cell, goal_cell: Cell) -> list[Cell] 
         _, _, cost, cell = heappop(frontier)
         if cost != best_cost[cell]:
             continue  # A cheaper route to this cell superseded this entry.
+
         # Finish when the goal is popped as the best candidate.
         if cell == goal_cell:
             # Follow the parents back to the start, then reverse the path.
@@ -101,14 +109,17 @@ def astar(planning_grid: Grid, start_cell: Cell, goal_cell: Cell) -> list[Cell] 
             # Check the bounds before using the cells as Python indices.
             if not (0 <= nx < width and 0 <= ny < height) or planning_grid[ny][nx]:
                 continue
+
             neighbor = (nx, ny)
             new_cost = cost + 1
             if new_cost < best_cost.get(neighbor, inf):
                 best_cost[neighbor] = new_cost
                 parents[neighbor] = cell
                 h = abs(gx - nx) + abs(gy - ny)
+
                 # f = g + h. On ties, prefer the smaller remaining estimate.
                 heappush(frontier, (new_cost + h, h, new_cost, neighbor))
+
     return None
 
 
@@ -151,18 +162,27 @@ def prepare_route(
     robot_radius_m: float = DEFAULT_ROBOT_RADIUS_M,
     safety_margin_m: float = DEFAULT_SAFETY_MARGIN_M,
 ) -> tuple[list[list[int]], list[Cell] | None]:
-    """Prepare the grid and waypoints once, for both following and detours.
+    """Return the driving grid and waypoints planned with extra clearance.
 
-    Pass both returned values to step_navigation. If the route is None,
-    the prepared grid is still available for display or debugging.
+    Pass both returned values to step_navigation. The driving grid uses
+    the normal clearance for route following and local avoidance.
     """
-    grid = prepare_map(
+    driving_grid = prepare_map(
         raw_grid, resolution_m=resolution_m,
         robot_radius_m=robot_radius_m, safety_margin_m=safety_margin_m,
     )
-    path = astar(grid, start_xy, goal_xy)
-    waypoints = None if path is None else _path_to_waypoints(path, grid)
-    return grid, waypoints
+
+    # Plan turns 1 cm farther from obstacles so the next segment can be
+    # clear even when motion control stops a few millimetres before a waypoint.
+    route_grid = prepare_map(
+        raw_grid, resolution_m=resolution_m,
+        robot_radius_m=robot_radius_m, safety_margin_m=safety_margin_m + 0.01,
+    )
+
+    path = astar(route_grid, start_xy, goal_xy)
+    waypoints = None if path is None else _path_to_waypoints(path, route_grid)
+    return driving_grid, waypoints
+
 
 def plan_global_path(
     raw_grid: Grid, start_xy: Cell, goal_xy: Cell, *,
@@ -251,6 +271,7 @@ def _segment_is_clear(
     x0, y0 = start_xy
     x1, y1 = goal_xy
     dx, dy = x1 - x0, y1 - y0
+
     # Pixel centers are integers. Half a pixel reaches the cell boundary.
     edge = 0.5 + 1e-9
     rows = range(ceil(min(y0, y1) - edge), floor(max(y0, y1) + edge) + 1)
@@ -265,6 +286,7 @@ def _segment_is_clear(
         right = floor(max(xa, xb) + edge)
         if not _row_is_clear(planning_grid, row, left, right):
             return False
+
     return True
 
 
@@ -295,6 +317,7 @@ def _follow_route(
         if _segment_is_clear(position, target, planning_grid):
             return MotionRequest(Mode.SUIVRE, waypoint_xy=target)
         break
+
     return _finish(state, MotionRequest(Mode.ARRET, reason="Segment global bloqué."))
 
 
@@ -315,6 +338,7 @@ def step_navigation(
 
     if state.detour is None:
         request = _follow_route(state, pose, waypoints, planning_grid, config.waypoint_tolerance_px)
+
         # A clear front lets the waypoint request go straight to motion control.
         if request.mode is not Mode.SUIVRE or _front_level(prox_horizontal) < config.enter_threshold:
             return request
@@ -331,6 +355,7 @@ def step_navigation(
             return _finish(state, MotionRequest(Mode.ARRET, reason="Aucun côté libre pour le détour."))
 
     result = step_local_navigation(state.detour, pose, prox_horizontal, waypoints, planning_grid, config)
+
     # A motion request means the local module still decides the next action.
     if isinstance(result, MotionRequest):
         return _finish(state, result) if result.mode is Mode.ARRET else result
