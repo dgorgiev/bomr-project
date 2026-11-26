@@ -1,14 +1,16 @@
 """
-kalman_v1.py - EKF pour la pose du Thymio (Mamoun) - version de base
+kalman.py - EKF pour la pose du Thymio (Mamoun)
 Fusion odométrie (roues) + caméra. Etat [x, y, theta].
 cf. cours 7/8 slides 47-48. Ici Q = bruit mouvement, R = bruit cam (comme slides 42-46,
 attention les slides 47-48 inversent Q et R).
++ rejet des mesures aberrantes (khi2) et détection kidnapping.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from enum import Enum
 from typing import Optional, Sequence
 
 import numpy as np
@@ -34,9 +36,19 @@ class KalmanConfig:
     init_pos_std: float = 10.0        # [À CONFIRMER - VISION]
     init_angle_std: float = 0.1       # [À CONFIRMER - VISION]
 
+    gate_chi2: float = 16.27          # khi2 3 ddl 99.9%, pas toucher
+    kidnap_rejects: int = 5           # [À RÉGLER] dépend de la fréquence cam
+
+
+class UpdateStatus(Enum):
+    NO_MEASUREMENT = "no_measurement"   # cam cachée
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    KIDNAPPED = "kidnapped"             # -> la nav doit replanifier
+
 
 class PoseEKF:
-    # usage : ekf.step(v, omega, dt, pose_cam ou None) puis ekf.pose
+    # usage : status = ekf.step(v, omega, dt, pose_cam ou None) puis ekf.pose
 
     def __init__(self, initial_pose: Pose, config: Optional[KalmanConfig] = None):
         self.cfg = config or KalmanConfig()
@@ -46,10 +58,15 @@ class PoseEKF:
         self.var_omega = 2.0 * wheel_var / c.wheel_base_mm ** 2  # w = (vr-vl)/L
         # R = bruit cam, diagonale (x, y, theta supposés indépendants)
         self.R = np.diag([c.cam_pos_std ** 2, c.cam_pos_std ** 2, c.cam_angle_std ** 2])
-        self.x = np.array([initial_pose[0], initial_pose[1], wrap_angle(initial_pose[2])],
-                          dtype=float)                           # état
-        self.P = np.diag([c.init_pos_std ** 2, c.init_pos_std ** 2,
-                          c.init_angle_std ** 2])                # incertitude
+        self.reset(initial_pose)
+
+    def reset(self, pose: Pose, P: Optional[np.ndarray] = None) -> None:
+        # au départ ou après un kidnapping
+        c = self.cfg
+        self.x = np.array([pose[0], pose[1], wrap_angle(pose[2])], dtype=float)   # état
+        self.P = P if P is not None else np.diag(                                 # incertitude
+            [c.init_pos_std ** 2, c.init_pos_std ** 2, c.init_angle_std ** 2])
+        self._rejects = 0       # nb de mesures rejetées d'affilée
 
     @property
     def pose(self) -> Pose:
@@ -83,22 +100,35 @@ class PoseEKF:
                       self.cfg.model_angle_var]) * dt
         self.P = F @ self.P @ F.T + Q      # l'incertitude augmente
 
-    def update(self, z: Optional[Sequence[float]]) -> None:
+    def update(self, z: Optional[Sequence[float]]) -> UpdateStatus:
         # étape 2 : correction avec la cam
         if z is None:
-            return                          # cam cachée, on garde la prédiction
+            return UpdateStatus.NO_MEASUREMENT     # cam cachée, on garde la prédiction
         z = np.asarray(z, dtype=float)
-        innovation = z - self.x             # écart mesure - prédiction
+        innovation = z - self.x                     # écart mesure - prédiction
         innovation[2] = wrap_angle(innovation[2])   # pb à ±180° sinon
         S = self.P + self.R   # H = I
-        K = self.P @ np.linalg.inv(S)       # gain : confiance cam vs prédiction
+        S_inv = np.linalg.inv(S)
+
+        d2 = float(innovation @ S_inv @ innovation)   # mahalanobis
+        if d2 > self.cfg.gate_chi2:
+            self._rejects += 1
+            if self._rejects >= self.cfg.kidnap_rejects:
+                # trop de rejets d'affilée = robot déplacé, on se recale sur la cam
+                self.reset((z[0], z[1], z[2]), P=self.R.copy())
+                return UpdateStatus.KIDNAPPED
+            return UpdateStatus.REJECTED            # mesure isolée bizarre -> ignorée
+
+        self._rejects = 0
+        K = self.P @ S_inv                  # gain : confiance cam vs prédiction
         self.x = self.x + K @ innovation    # pose corrigée
         self.x[2] = wrap_angle(self.x[2])
         self.P = (np.eye(3) - K) @ self.P   # l'incertitude diminue
-        self.P = (self.P + self.P.T) / 2.0  # reste symétrique
+        self.P = (self.P + self.P.T) / 2.0   # reste symétrique
+        return UpdateStatus.ACCEPTED
 
     def step(self, v: float, omega: float, dt: float,
-             z: Optional[Sequence[float]] = None) -> None:
+             z: Optional[Sequence[float]] = None) -> UpdateStatus:
         # un pas complet : roues puis cam
         self.predict(v, omega, dt)
-        self.update(z)
+        return self.update(z)
