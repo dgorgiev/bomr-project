@@ -19,10 +19,9 @@ Point = Tuple[float, float]
 
 # ---------------- constantes Thymio ----------------
 
-THYMIO_SPEED_TO_MM_S = 0.312   # [À CONFIRMER - SOL] mesuré sur parquet (62cm en 10s à 200), cheat sheet dit 0.4
-                               # refaire sur la piste : 0.312 * D_reelle / D_estimee
+THYMIO_SPEED_TO_MM_S = 0.338   # [CALIBRÉ] feuille de la piste, calibrate.py x3 (0.338 / 0.333 / 0.342 -> moyenne), 0.312 sur parquet
 THYMIO_WHEEL_BASE_MM = 95.0    # [CALIBRÉ] cheat sheet
-THYMIO_TURN_FACTOR = 1.0       # [À CONFIRMER - SOL] glissement en rotation, faire un 360 et mesurer -> A/360
+THYMIO_TURN_FACTOR = 0.917     # [CALIBRÉ] calibrate.py x3 (0.920 / 0.927 / 0.903 -> moyenne) : le robot tourne ~8% de - que les roues
 
 
 def wrap_angle(angle: float) -> float:
@@ -51,11 +50,11 @@ class MotionConfig:
 
     # gains, réglés en simu pr l'instant
     k_rho: float = 0.8                      # [À RÉGLER]
-    k_alpha: float = 2.5                    # [À RÉGLER]
+    k_alpha: float = 1.2                    # 2.5 -> 1.2 : avec le retard de la cam ça zigzaguait (simu : 9-13 inversions de cap/m -> 2.5)
     k_rotate: float = 2.0                   # [À RÉGLER]
 
     accel_max: float = 150.0                # [À RÉGLER] mm/s^2, anti à-coups
-    ang_accel_max: float = 4.0              # [À RÉGLER]
+    ang_accel_max: float = 8.0              # 4 -> 8 rad/s^2 : le limiteur ajoutait du retard sur omega, + d'oscillations
 
     # seuils
     rotate_enter: float = math.radians(60)  # [À RÉGLER]
@@ -232,7 +231,6 @@ class MotionController:
         return (vl + vr) / 2.0, (-omega if cfg.y_axis_down else omega) # v = moyenne des 2 roues
 
     def _advance_waypoints(self, x: float, y: float) -> bool:
-        print(f"Waypoints : (x: {x}, y: {y})")
         # waypoint atteint ou dépassé -> suivant
         cfg, reached_any = self.cfg, False
         while self.index < len(self.path):      # while car on peut en valider plusieurs d'un coup
