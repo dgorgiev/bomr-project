@@ -3,12 +3,15 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
-from math import atan2, ceil, cos, floor, pi, sin
+import logging
+from math import atan2, cos, dist, hypot, pi, sin
 
 from .navigation import (
     Cell, Grid, Mode, MotionRequest, PosePixels, Velocity,
-    _front_level, _row_is_clear, _segment_is_clear, _waypoint_reached,
+    _front_level, _segment_is_clear, _waypoint_reached,
 )
+
+LOG = logging.getLogger(__name__)
 
 
 class DetourSide(Enum):
@@ -30,8 +33,11 @@ class LocalNavConfig:
     avoid_speed_m_s: float
     avoid_turn_rad_s: float
     lookahead_s: float  # How far ahead to check the proposed motion.
-    rejoin_clearance_m: float = 0.05  # Required progress after the last detection.
+    rejoin_clearance_m: float = 0.04  # Required progress after the last detection.
     rejoin_heading_tolerance_rad: float = pi / 18
+    straight_step_m: float = 0.05  # Distance between heading corrections.
+    front_only_rejoin_m: float = 0.15  # Longer progress before inspecting a return without a flank reading.
+    detour_side_probe_m: float = 0.15  # Preferred diagonal room when choosing a side.
 
 
 @dataclass
@@ -44,6 +50,13 @@ class LocalNavState:
     last_obstacle_progress_px: float | None = None  # Along-route position at detection.
     clear_count: int = 0  # Number of clear readings in a row.
     rejoin_index: int | None = None  # Set once a rejoin point is selected.
+    front_pivoting: bool = False
+    pivot_heading_rad: float | None = None
+    pivot_direction: int = 0
+    straight_start_xy: tuple[float, float] | None = None
+    straight_flank_close: bool = False
+    last_front_progress_px: float | None = None
+    rejoin_sensor_checks: int = 0
 
 
 def _heading_error(target: float, current: float) -> float:
@@ -56,39 +69,25 @@ def _route_progress(x: float, y: float, heading: float) -> float:
     return x * cos(heading) - y * sin(heading)
 
 
+def _straight_motion_is_clear(
+    pose: PosePixels, distance_m: float, planning_grid: Grid, resolution_m: float,
+) -> bool:
+    travel = distance_m / resolution_m
+    x, y, heading = pose.x, pose.y, pose.heading_rad
+    end = (x + travel * cos(heading), y - travel * sin(heading))
+    return _segment_is_clear((x, y), end, planning_grid)
+
+
 def _detour_motion_is_clear(
     pose: PosePixels, velocity: Velocity, planning_grid: Grid, config: LocalNavConfig,
 ) -> bool:
-    """Check the centre's motion on the grid that already includes clearance."""
-    # Speed times seconds gives metres. Divide by metres per pixel for the grid.
-    # Angular speed times seconds already gives the turn in radians.
-    travel = velocity.forward_m_s * config.lookahead_s / config.resolution_m
-    rotation = velocity.turn_rad_s * config.lookahead_s
-    x, y, heading = pose.x, pose.y, pose.heading_rad
-    if travel == 0 or abs(rotation) < 1e-9:
-        # For an in-place turn the segment has zero length and checks the current cell.
-        end = (x + travel * cos(heading), y - travel * sin(heading))
-        return _segment_is_clear((x, y), end, planning_grid)
+    """Check straight travel or a stationary centre on the inflated map."""
+    if velocity.forward_m_s != 0.0 and velocity.turn_rad_s != 0.0:
+        return False  # The straight-line check cannot validate a curved command.
 
-    # Cover each part of the lookahead arc with a square whose half-width
-    # equals the distance travelled in that step. This also checks pixel corners.
-    count = max(1, ceil(2 * abs(travel)), ceil(abs(rotation) / (pi / 12)))
-    extent, step_angle = abs(travel / count), rotation / count
-    half_angle = step_angle / 2
-    # The chord joins the endpoints of an arc step and points along its middle heading.
-    chord = (travel / count) * sin(half_angle) / half_angle
-    for _ in range(count):
-        left, right = ceil(x - extent - 0.5), floor(x + extent + 0.5)
-        top, bottom = ceil(y - extent - 0.5), floor(y + extent + 0.5)
-        if not all(
-            _row_is_clear(planning_grid, row, left, right)
-            for row in range(top, bottom + 1)
-        ):
-            return False
-        x += chord * cos(heading + half_angle)
-        y -= chord * sin(heading + half_angle)
-        heading += step_angle
-    return True
+    # An in-place turn has zero travel, so this checks the current cell.
+    distance_m = velocity.forward_m_s * config.lookahead_s
+    return _straight_motion_is_clear(pose, distance_m, planning_grid, config.resolution_m)
 
 
 def start_local_avoidance(
@@ -96,18 +95,35 @@ def start_local_avoidance(
     waypoint_index: int, planning_grid: Grid, config: LocalNavConfig,
 ) -> LocalNavState | None:
     """Choose a side when the global navigator detects an obstacle."""
+    left_level = max(prox_horizontal[0:2])
+    right_level = max(prox_horizontal[3:5])
     sides = [
-        (prox_horizontal[0], DetourSide.GAUCHE, 1),
-        (prox_horizontal[4], DetourSide.DROITE, -1),
+        (left_level, DetourSide.GAUCHE, 1),
+        (right_level, DetourSide.DROITE, -1),
     ]
-    # Try the side with the weaker outer sensor reading first.
-    # Check that a short move at 45 degrees fits in the cleared map.
-    for _, side, sign in sorted(sides, key=lambda candidate: candidate[0]):
-        probe = PosePixels(pose.x, pose.y, pose.heading_rad + sign * pi / 4)
-        if _detour_motion_is_clear(probe, Velocity(config.avoid_speed_m_s, 0), planning_grid, config):
-            target_x, target_y = waypoints[waypoint_index]
-            heading = atan2(pose.y - target_y, target_x - pose.x)
-            return LocalNavState(side, heading, waypoint_index)
+    # Prefer the side that clears a longer diagonal. When both pass the same
+    # distance check, prefer the side with the weaker maximum sensor reading.
+    sides.sort(key=lambda candidate: candidate[0])
+    minimum_m = config.avoid_speed_m_s * config.lookahead_s
+    preferred_m = config.detour_side_probe_m
+    distances_m = sorted({
+        minimum_m, max(minimum_m, preferred_m / 3),
+        max(minimum_m, 2 * preferred_m / 3), max(minimum_m, preferred_m),
+    }, reverse=True)
+    for distance_m in distances_m:
+        for _, side, sign in sides:
+            probe = PosePixels(pose.x, pose.y, pose.heading_rad + sign * pi / 4)
+            if _straight_motion_is_clear(probe, distance_m, planning_grid, config.resolution_m):
+                target_x, target_y = waypoints[waypoint_index]
+                heading = atan2(pose.y - target_y, target_x - pose.x)
+                LOG.debug(
+                    "Detour side %s: clear diagonal probe for %.0f mm (left IR %d, right IR %d).",
+                    side.value, distance_m * 1000, left_level, right_level,
+                )
+                return LocalNavState(
+                    side, heading, waypoint_index,
+                    last_front_progress_px=_route_progress(pose.x, pose.y, heading),
+                )
     # Both test moves hit blocked cells. The global navigator requests a stop.
     return None
 
@@ -157,6 +173,87 @@ def _aim_at_rejoin_point(
     )
 
 
+def _checked_rejoin_request(
+    state: LocalNavState, pose: PosePixels, target: Cell, index: int,
+    front_level: int, config: LocalNavConfig,
+) -> MotionRequest | None:
+    """Face the waypoint and confirm clear readings before driving back."""
+    request = _aim_at_rejoin_point(pose, target, index, config)
+    if request.velocity is not None:
+        state.rejoin_sensor_checks = 0
+        return request
+    if state.rejoin_sensor_checks >= config.clear_samples:
+        return request
+    if front_level > config.exit_threshold:
+        return None  # The proposed return revealed the obstacle again.
+
+    state.rejoin_sensor_checks += 1
+    if state.rejoin_sensor_checks >= config.clear_samples:
+        return request
+    return MotionRequest(
+        Mode.REJOINDRE, velocity=Velocity(0, 0), waypoint_index=index,
+        reason="Holding still to check the return direction",
+    )
+
+
+def _step_detour_motion(
+    state: LocalNavState, pose: PosePixels, front: int, flank: int, sign: int,
+    course_error: float, config: LocalNavConfig,
+) -> tuple[Velocity, str]:
+    """Use the sensor-based steering decision as a pivot followed by a straight leg."""
+    velocity, reason = _avoidance_velocity(front, flank, sign, course_error, config)
+    xy = (pose.x, pose.y)
+    flank_close = flank >= config.enter_threshold
+    tolerance = pi / 90  # Treat a heading error under two degrees as aligned.
+
+    if front >= config.enter_threshold or (state.front_pivoting and front > config.exit_threshold):
+        # Keep turning through small sensor changes. Once the front clears,
+        # commit to a straight leg before correcting back toward the box.
+        state.front_pivoting = True
+        state.pivot_heading_rad = None
+        state.straight_start_xy = xy
+        state.straight_flank_close = flank_close
+        return Velocity(0, sign * config.avoid_turn_rad_s), "Turning in place until the centre sensors clear"
+
+    state.front_pivoting = False
+    if velocity.forward_m_s <= 0.0:
+        return velocity, reason
+
+    if state.pivot_heading_rad is not None:
+        if flank_close and state.pivot_direction != sign:
+            # The box is now close on the side. Reassess the turn away from it.
+            state.straight_start_xy = None
+        else:
+            remaining = _heading_error(state.pivot_heading_rad, pose.heading_rad)
+            # Keep the original turn direction. If we went past the target angle,
+            # start the next leg instead of turning back to correct the overshoot.
+            if state.pivot_direction * remaining > tolerance:
+                return Velocity(0, state.pivot_direction * config.avoid_turn_rad_s), "Pivoting to align for the next straight detour leg"
+            state.straight_start_xy = xy
+            state.straight_flank_close = flank_close
+        state.pivot_heading_rad = None
+
+    straight_command = Velocity(velocity.forward_m_s, 0)
+    newly_close = flank_close and not state.straight_flank_close
+    if state.straight_start_xy is not None and not newly_close:
+        leg_distance_m = dist(state.straight_start_xy, xy) * config.resolution_m
+        if leg_distance_m < config.straight_step_m:
+            return straight_command, "Driving straight during the detour"
+
+    # Convert the intended curve to a small heading correction, followed by
+    # a straight leg. Cap individual corrections at fifteen degrees.
+    leg_time_s = config.straight_step_m / velocity.forward_m_s
+    adjustment = max(-pi / 12, min(pi / 12, velocity.turn_rad_s * leg_time_s))
+    if abs(adjustment) > tolerance:
+        state.pivot_heading_rad = pose.heading_rad + adjustment
+        state.pivot_direction = 1 if adjustment > 0 else -1
+        return Velocity(0, state.pivot_direction * config.avoid_turn_rad_s), "Pivoting to align for the next straight detour leg"
+
+    state.straight_start_xy = xy
+    state.straight_flank_close = flank_close
+    return straight_command, "Driving straight during the detour"
+
+
 def step_local_navigation(
     state: LocalNavState, pose: PosePixels, prox_horizontal: Sequence[int],
     waypoints: Sequence[Cell], planning_grid: Grid, config: LocalNavConfig,
@@ -170,50 +267,81 @@ def step_local_navigation(
     heading = state.route_heading_rad
     progress = _route_progress(pose.x, pose.y, heading)
     front_level = _front_level(prox_horizontal)
+    # Positive rotation turns left. During the detour, the box is on the other side.
+    sign = 1 if state.detour_side is DetourSide.GAUCHE else -1
 
     if state.rejoin_index is not None:
-        target = waypoints[state.rejoin_index]
+        index = state.rejoin_index
+        target = waypoints[index]
         if front_level < config.enter_threshold:
             if not _segment_is_clear(xy, target, planning_grid):
                 return MotionRequest(Mode.ARRET, reason="Le segment de reprise est bloqué sur la carte.")
             if _waypoint_reached(pose, target, config.waypoint_tolerance_px):
-                return state.rejoin_index
-            return _aim_at_rejoin_point(pose, target, state.rejoin_index, config)
+                return index
+            request = _checked_rejoin_request(state, pose, target, index, front_level, config)
+            if request is not None:
+                return request
         # Turning toward the rejoin point revealed the box again. Keep detouring.
         state.rejoin_index = None
-        state.last_obstacle_progress_px = progress
+        state.rejoin_sensor_checks = 0
+        state.last_front_progress_px = progress
+        if state.last_obstacle_progress_px is not None:
+            state.last_obstacle_progress_px = progress
         state.clear_count = 0
+        state.front_pivoting = False
+        # Turn away before moving again, even when only an outer sensor saw the box.
+        state.pivot_heading_rad = pose.heading_rad + sign * pi / 12
+        state.pivot_direction = sign
+        state.straight_start_xy = None
 
-    # Positive rotation turns left. During the detour, the box is on the other side.
-    sign = 1 if state.detour_side is DetourSide.GAUCHE else -1
     front = max(prox_horizontal[1:4])
     flank = prox_horizontal[4 if sign == 1 else 0]
+    if front >= config.enter_threshold:
+        state.last_front_progress_px = progress
     if front < config.enter_threshold and flank > config.exit_threshold:
         # Remember where the side sensor last saw the box during the detour.
         state.last_obstacle_progress_px = progress
 
-    last_detection = state.last_obstacle_progress_px
+    front_only = state.last_obstacle_progress_px is None
+    if front_only:
+        last_detection = state.last_front_progress_px
+        clearance_m = config.front_only_rejoin_m
+    else:
+        last_detection = state.last_obstacle_progress_px
+        clearance_m = config.rejoin_clearance_m
     if last_detection is not None and front_level <= config.exit_threshold:
         state.clear_count += 1
         # Require clear readings and forward progress. A turn alone can
         # move the box out of the sensors' view before the robot has passed it.
         advance_m = (progress - last_detection) * config.resolution_m
-        if state.clear_count >= config.clear_samples and advance_m >= config.rejoin_clearance_m:
+        if state.clear_count >= config.clear_samples and advance_m >= clearance_m:
             # Take the first waypoint ahead with a clear segment on the map.
             for i in range(state.first_waypoint_index, len(waypoints)):
                 target = waypoints[i]
-                target_progress = _route_progress(target[0], target[1], heading)
-                if target_progress < progress - config.waypoint_tolerance_px:
+                if i == 0:
+                    dx, dy = cos(heading), -sin(heading)
+                else:
+                    previous = waypoints[i - 1]
+                    dx, dy = target[0] - previous[0], target[1] - previous[1]
+                # A bend can put a later waypoint to the left of the original
+                # detour heading. Use the waypoint's incoming leg to tell if we passed it.
+                distance_past = (pose.x - target[0]) * dx + (pose.y - target[1]) * dy
+                if distance_past > config.waypoint_tolerance_px * hypot(dx, dy):
                     continue
                 if _segment_is_clear(xy, target, planning_grid):
                     state.rejoin_index = i
-                    return _aim_at_rejoin_point(pose, target, i, config)
+                    state.rejoin_sensor_checks = 0
+                    request = _checked_rejoin_request(state, pose, target, i, front_level, config)
+                    assert request is not None  # A candidate is only selected with clear readings.
+                    return request
     else:
         # Any reading above the clearance threshold breaks the streak.
         state.clear_count = 0
 
     course_error = _heading_error(heading, pose.heading_rad)
-    velocity, reason = _avoidance_velocity(front, flank, sign, course_error, config)
+    velocity, reason = _step_detour_motion(
+        state, pose, front, flank, sign, course_error, config,
+    )
     if not _detour_motion_is_clear(pose, velocity, planning_grid, config):
         # The sensors guide the detour. The grid still limits where it can go.
         return MotionRequest(
