@@ -94,8 +94,8 @@ class Camera:
             if not device.open(self.index, backend):
                 raise RuntimeError(f"Cannot open camera {self.index}. Check the camera index and permissions.")
             # 640x480 par défaut, + de pixels = marqueurs mieux détectés
-            device.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-            device.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            #device.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            #device.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
             LOG.info("Camera %d opened. Waiting for its first frame.", self.index)
             while not self._halt.is_set():
                 ok, frame = device.read()
@@ -172,13 +172,13 @@ class Mission:
         self.mm_per_px = 1000 * resolution
         self.nav_config = LocalNavConfig(
             enter_threshold=1800,
-            exit_threshold=900,
-            clear_samples=3,
+            exit_threshold=1000,
+            clear_samples=2,
             waypoint_tolerance_px=WAYPOINT_TOLERANCE_MM / self.mm_per_px,
             resolution_m=resolution,
-            avoid_speed_m_s=0.04,
-            avoid_turn_rad_s=0.8,
-            lookahead_s=0.35,
+            avoid_speed_m_s=0.05,
+            avoid_turn_rad_s=0.4,
+            lookahead_s=0.5,
         )
         self.controller = MotionController()
         self.nav_state = nav.NavigationState()
