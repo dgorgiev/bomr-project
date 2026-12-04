@@ -171,8 +171,8 @@ class Mission:
         resolution = vision.resolution_m
         self.mm_per_px = 1000 * resolution
         self.nav_config = LocalNavConfig(
-            enter_threshold=1800,
-            exit_threshold=1000,
+            enter_threshold=2000,
+            exit_threshold=1200,
             clear_samples=2,
             waypoint_tolerance_px=WAYPOINT_TOLERANCE_MM / self.mm_per_px,
             resolution_m=resolution,
