@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 import logging
-from math import atan2, cos, dist, hypot, pi, sin
+from math import atan2, cos, dist, hypot, pi, radians, sin
 
 from .navigation import (
     Cell, Grid, Mode, MotionRequest, PosePixels, Velocity,
@@ -35,9 +35,11 @@ class LocalNavConfig:
     lookahead_s: float  # How far ahead to check the proposed motion.
     rejoin_clearance_m: float = 0.04  # Required progress after the last detection.
     rejoin_heading_tolerance_rad: float = pi / 18
-    straight_step_m: float = 0.05  # Distance between heading corrections.
+    straight_step_m: float = 0.06  # Distance between heading corrections.
     front_only_rejoin_m: float = 0.15  # Longer progress before inspecting a return without a flank reading.
     detour_side_probe_m: float = 0.15  # Preferred diagonal room when choosing a side.
+    close_side_turn_threshold: int = 2500  # Side reading for a larger correction.
+    close_side_turn_deg: float = 25.0  # Turn away by this angle when the side sensor reads high.
 
 
 @dataclass
@@ -57,6 +59,7 @@ class LocalNavState:
     straight_flank_close: bool = False
     last_front_progress_px: float | None = None
     rejoin_sensor_checks: int = 0
+    rejoin_retry_origin_xy: tuple[float, float] | None = None
 
 
 def _heading_error(target: float, current: float) -> float:
@@ -241,9 +244,11 @@ def _step_detour_motion(
             return straight_command, "Driving straight during the detour"
 
     # Convert the intended curve to a small heading correction, followed by
-    # a straight leg. Cap individual corrections at fifteen degrees.
+    # a straight leg. Use a larger turn away when the side sensor sees the box close.
     leg_time_s = config.straight_step_m / velocity.forward_m_s
     adjustment = max(-pi / 12, min(pi / 12, velocity.turn_rad_s * leg_time_s))
+    if flank >= config.close_side_turn_threshold:
+        adjustment = sign * radians(config.close_side_turn_deg)
     if abs(adjustment) > tolerance:
         state.pivot_heading_rad = pose.heading_rad + adjustment
         state.pivot_direction = 1 if adjustment > 0 else -1
@@ -269,6 +274,8 @@ def step_local_navigation(
     front_level = _front_level(prox_horizontal)
     # Positive rotation turns left. During the detour, the box is on the other side.
     sign = 1 if state.detour_side is DetourSide.GAUCHE else -1
+    front = max(prox_horizontal[1:4])
+    flank = prox_horizontal[4 if sign == 1 else 0]
 
     if state.rejoin_index is not None:
         index = state.rejoin_index
@@ -281,7 +288,9 @@ def step_local_navigation(
             request = _checked_rejoin_request(state, pose, target, index, front_level, config)
             if request is not None:
                 return request
-        # Turning toward the rejoin point revealed the box again. Keep detouring.
+        # Give the robot room to move away before trying another return.
+        LOG.debug("Rejoin waypoint %s interrupted by front IR %d. Continuing the detour.", target, front_level)
+        state.rejoin_retry_origin_xy = xy
         state.rejoin_index = None
         state.rejoin_sensor_checks = 0
         state.last_front_progress_px = progress
@@ -290,12 +299,11 @@ def step_local_navigation(
         state.clear_count = 0
         state.front_pivoting = False
         # Turn away before moving again, even when only an outer sensor saw the box.
-        state.pivot_heading_rad = pose.heading_rad + sign * pi / 12
+        turn_deg = config.close_side_turn_deg if flank >= config.close_side_turn_threshold else 15.0
+        state.pivot_heading_rad = pose.heading_rad + sign * radians(turn_deg)
         state.pivot_direction = sign
         state.straight_start_xy = None
 
-    front = max(prox_horizontal[1:4])
-    flank = prox_horizontal[4 if sign == 1 else 0]
     if front >= config.enter_threshold:
         state.last_front_progress_px = progress
     if front < config.enter_threshold and flank > config.exit_threshold:
@@ -311,9 +319,13 @@ def step_local_navigation(
         clearance_m = config.rejoin_clearance_m
     if last_detection is not None and front_level <= config.exit_threshold:
         state.clear_count += 1
-        # Require clear readings and forward progress. A turn alone can
-        # move the box out of the sensors' view before the robot has passed it.
-        advance_m = (progress - last_detection) * config.resolution_m
+        # The first attempt uses progress along the original route. After a
+        # rejected return the robot may be rounding a corner in another direction.
+        if state.rejoin_retry_origin_xy is None:
+            advance_px = progress - last_detection
+        else:
+            advance_px = dist(xy, state.rejoin_retry_origin_xy)
+        advance_m = advance_px * config.resolution_m
         if state.clear_count >= config.clear_samples and advance_m >= clearance_m:
             # Take the first waypoint ahead with a clear segment on the map.
             for i in range(state.first_waypoint_index, len(waypoints)):
@@ -335,8 +347,10 @@ def step_local_navigation(
                     assert request is not None  # A candidate is only selected with clear readings.
                     return request
     else:
-        # Any reading above the clearance threshold breaks the streak.
+        # Measure retry clearance from the last position with a blocked sensor.
         state.clear_count = 0
+        if state.rejoin_retry_origin_xy is not None:
+            state.rejoin_retry_origin_xy = xy
 
     course_error = _heading_error(heading, pose.heading_rad)
     velocity, reason = _step_detour_motion(
