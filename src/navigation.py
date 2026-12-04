@@ -32,7 +32,7 @@ LEG_TOLERANCE_M = 0.04
 WAYPOINT_MARGIN_STEP_PENALTY = 8
 # chemin au milieu de l'espace libre : une case à moins de CENTER_PREF_M de la zone bleue coûte + cher
 # (jusqu'à x(1+CENTER_WEIGHT) collé au bleu) -> l'A* préfère le centre des couloirs (idée du voronoï)
-CENTER_PREF_M = 0.15
+CENTER_PREF_M = 0.05
 CENTER_WEIGHT = 8.0
 SIMPLIFY_TOLERANCE_M = 0.01   # les lignes droites restent à moins de 1 cm du chemin centré
 
