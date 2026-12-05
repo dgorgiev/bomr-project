@@ -61,6 +61,7 @@ def prepare_map(
         for x in range(pad, width - pad):
             left, right = x - pad, x + pad + 1
 
+            # Mark this cell as blocked if the robot's clearance square contains any obstacle.
             # Add back the top-left overlap because it was subtracted twice.
             count = bottom[right] - top[right] - bottom[left] + top[left]
             grid[y][x] = int(count > 0)
@@ -82,6 +83,7 @@ def prepare_route(
     if free_start is None or free_goal is None:
         return collision_grid, None
 
+    # Measure each free cell's distance to the blocked area so A* can prefer wider passages.
     blocked = np.asarray(collision_grid, dtype=bool)
     clearance = cv2.distanceTransform((~blocked).astype(np.uint8), cv2.DIST_L2, 5)
     path = _center_astar(blocked, clearance, free_start, free_goal, CENTER_PREF_M / resolution_m)
@@ -119,6 +121,7 @@ def _center_astar(
              (1, 1, sqrt(2)), (1, -1, sqrt(2)), (-1, 1, sqrt(2)), (-1, -1, sqrt(2))]
     best = {start: 0.0}
     parents: dict[Cell, Cell] = {}
+    # A* checks cells in order of cost so far plus straight-line distance to the goal.
     frontier = [(hypot(gx - start[0], gy - start[1]), 0.0, start)]
     while frontier:
         _, cost, cell = heappop(frontier)
@@ -158,6 +161,7 @@ def _simplify_near_path(path: list[Cell], grid: Grid, tolerance_px: float) -> li
             d = _distance_to_segment(path[k], path[i], path[j])
             if d > far_d:
                 far, far_d = k, d
+        # If the shortcut strays too far or crosses a blocked cell, split at the farthest path point.
         if far_d > tolerance_px or not _segment_is_clear(path[i], path[j], grid):
             keep.add(far)
             stack += [(i, far), (far, j)]
@@ -216,6 +220,7 @@ def _front_level(prox_horizontal: Sequence[int]) -> int:
 
 def _waypoint_reached(pose: PosePixels, target: Cell, tolerance_px: float) -> bool:
     """Treat the waypoint as reached within the given distance in pixels."""
+    # Compare straight-line distance so the tolerance works the same from any direction.
     return hypot(target[0] - pose.x, target[1] - pose.y) <= tolerance_px
 
 
@@ -223,6 +228,7 @@ def _segment_is_clear(
     start_xy: tuple[float, float], goal_xy: tuple[float, float], planning_grid: Grid
 ) -> bool:
     """Check whether a straight segment touches only free cells."""
+    # Both occupied cells and positions outside the arena count as blockers.
     return _segment_blocker(start_xy, goal_xy, planning_grid) is None
 
 
@@ -235,6 +241,7 @@ def _segment_blocker(
     dx, dy = x1 - x0, y1 - y0
 
     # Pixel centers are integers. Half a pixel reaches the cell boundary.
+    # The small margin also includes cells touched exactly at an edge or corner.
     edge = 0.5 + 1e-9
     rows = range(ceil(min(y0, y1) - edge), floor(max(y0, y1) + edge) + 1)
     for row in rows:
@@ -262,6 +269,7 @@ def _distance_to_segment(point: tuple[float, float], a: Cell, b: Cell) -> float:
     (px, py), (ax, ay), (bx, by) = point, a, b
     dx, dy = bx - ax, by - ay
     length2 = dx * dx + dy * dy
+    # Use the nearest endpoint if the projection falls beyond the segment.
     t = 0.0 if length2 == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / length2))
     return hypot(px - (ax + t * dx), py - (ay + t * dy))
 
@@ -276,6 +284,7 @@ def route_blocker(
     height, width = len(planning_grid), len(planning_grid[0])
 
     def blocked(px: float, py: float) -> bool:
+        # Round the estimated position to the grid cell it falls in.
         cx, cy = round(px), round(py)
         return not (0 <= cy < height and 0 <= cx < width) or bool(planning_grid[cy][cx])
 
@@ -316,6 +325,7 @@ def _follow_route(
         return _finish(state, MotionRequest(Mode.ARRET, reason="No waypoint remains on the route."))
 
     target = waypoints[index]
+    # The previous waypoint anchors the planned leg. For the first leg, use the route start.
     leg_start = waypoints[index - 1] if index > 0 else route_start
     blocker = route_blocker((pose.x, pose.y), leg_start, target, planning_grid, band_px)
     if blocker is None:
@@ -343,6 +353,7 @@ def step_navigation(
         return _finish(state, MotionRequest(Mode.ARRET, reason="Trajet ou mesures absents."))
     band_px = LEG_TOLERANCE_M / config.resolution_m
 
+    # Check the mapped leg first, then use the proximity sensors to detect a new obstacle.
     if state.detour is None:
         request = _follow_route(
             state, pose, waypoints, planning_grid, route_start, band_px,
@@ -368,6 +379,7 @@ def step_navigation(
     if isinstance(result, MotionRequest):
         return _finish(state, result) if result.mode is Mode.ARRET else result
 
+    # Resume at the reached waypoint, which can be farther along than the interrupted one.
     state.waypoint_index = result  # Local avoidance returns the waypoint it reached.
     state.detour = None
     return _follow_route(

@@ -64,6 +64,7 @@ class LocalNavState:
 
 def _heading_error(target: float, current: float) -> float:
     """Find the shortest signed turn from the current heading to the target."""
+    # Wrap the difference so crossing the angle boundary only requires a short turn.
     return (target - current + pi) % (2 * pi) - pi
 
 
@@ -75,6 +76,7 @@ def _route_progress(x: float, y: float, heading: float) -> float:
 def _straight_motion_is_clear(
     pose: PosePixels, distance_m: float, planning_grid: Grid, resolution_m: float,
 ) -> bool:
+    # Convert the travel distance to pixels and project it along the robot's heading.
     travel = distance_m / resolution_m
     x, y, heading = pose.x, pose.y, pose.heading_rad
     end = (x + travel * cos(heading), y - travel * sin(heading))
@@ -113,10 +115,12 @@ def start_local_avoidance(
         minimum_m, max(minimum_m, preferred_m / 3),
         max(minimum_m, 2 * preferred_m / 3), max(minimum_m, preferred_m),
     }, reverse=True)
+    # Check a line at 45 degrees on each side of the current heading.
     for distance_m in distances_m:
         for _, side, sign in sides:
             probe = PosePixels(pose.x, pose.y, pose.heading_rad + sign * pi / 4)
             if _straight_motion_is_clear(probe, distance_m, planning_grid, config.resolution_m):
+                # Use the direction to the interrupted waypoint to measure progress past the box.
                 target_x, target_y = waypoints[waypoint_index]
                 heading = atan2(pose.y - target_y, target_x - pose.x)
                 LOG.debug(
@@ -139,6 +143,7 @@ def _avoidance_velocity(
     The sign selects the detour side. The course error is the turn needed
     to return to the original heading once the box is clear.
     """
+    # The caller uses this steering choice to set the heading of the next straight leg.
     speed, turn = config.avoid_speed_m_s, config.avoid_turn_rad_s
     if flank >= config.enter_threshold:
         # Slow down and turn away when the box is very close.
@@ -178,8 +183,10 @@ def _checked_rejoin_request(
     front_level: int, config: LocalNavConfig,
 ) -> MotionRequest | None:
     """Face the waypoint and confirm clear readings before driving back."""
+    # Count these readings separately because the robot is now checking the return direction.
     request = _aim_at_rejoin_point(pose, target, index, config)
     if request.velocity is not None:
+        # Start counting clear readings once the robot has finished turning toward the waypoint.
         state.rejoin_sensor_checks = 0
         return request
     if state.rejoin_sensor_checks >= config.clear_samples:
@@ -234,6 +241,7 @@ def _step_detour_motion(
         state.pivot_heading_rad = None
 
     straight_command = Velocity(velocity.forward_m_s, 0)
+    # A new close reading from the side sensor can end a straight leg early.
     newly_close = flank_close and not state.straight_flank_close
     if state.straight_start_xy is not None and not newly_close:
         leg_distance_m = dist(state.straight_start_xy, xy) * config.resolution_m
@@ -271,9 +279,11 @@ def step_local_navigation(
     front_level = _front_level(prox_horizontal)
     # Positive rotation turns left. During the detour, the box is on the other side.
     sign = 1 if state.detour_side is DetourSide.GAUCHE else -1
+    # Use the middle sensors to steer away and the outer sensor facing the box to track its edge.
     front = max(prox_horizontal[1:4])
     flank = prox_horizontal[4 if sign == 1 else 0]
 
+    # Keep checking a chosen return path until the robot reaches the waypoint.
     if state.rejoin_index is not None:
         index = state.rejoin_index
         target = waypoints[index]
@@ -287,6 +297,7 @@ def step_local_navigation(
                 return request
         # Give the robot room to move away before trying another return.
         LOG.debug("Rejoin waypoint %s interrupted by front IR %d. Continuing the detour.", target, front_level)
+        # Measure clearance from this position and start both sensor counts over.
         state.rejoin_retry_origin_xy = xy
         state.rejoin_index = None
         state.rejoin_sensor_checks = 0
@@ -307,6 +318,7 @@ def step_local_navigation(
         # Remember where the side sensor last saw the box during the detour.
         state.last_obstacle_progress_px = progress
 
+    # Give the robot extra room to pass the box when only the front sensors have seen it.
     front_only = state.last_obstacle_progress_px is None
     if front_only:
         last_detection = state.last_front_progress_px
@@ -321,8 +333,10 @@ def step_local_navigation(
         if state.rejoin_retry_origin_xy is None:
             advance_px = progress - last_detection
         else:
+            # On a retry, measure straight-line distance from the last blocked position.
             advance_px = dist(xy, state.rejoin_retry_origin_xy)
         advance_m = advance_px * config.resolution_m
+        # The sensors must stay clear and the robot must travel far enough before looking for a return.
         if state.clear_count >= config.clear_samples and advance_m >= clearance_m:
             # Take the first waypoint ahead with a clear segment on the map.
             for i in range(state.first_waypoint_index, len(waypoints)):
@@ -335,6 +349,7 @@ def step_local_navigation(
                 # A bend can put a later waypoint to the left of the original
                 # detour heading. Use the waypoint's incoming leg to tell if we passed it.
                 distance_past = (pose.x - target[0]) * dx + (pose.y - target[1]) * dy
+                # Scale the tolerance by leg length to match the units of this dot product.
                 if distance_past > config.waypoint_tolerance_px * hypot(dx, dy):
                     continue
                 if _segment_is_clear(xy, target, planning_grid):
