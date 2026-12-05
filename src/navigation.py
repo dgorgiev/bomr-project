@@ -10,8 +10,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from heapq import heappop, heappush
-from math import ceil, floor, hypot, inf
+from math import ceil, floor, hypot, inf, sqrt
 from typing import TYPE_CHECKING
+
+import cv2
+import numpy as np
 
 if TYPE_CHECKING:
     from .navigation_local import LocalNavConfig, LocalNavState
@@ -21,9 +24,17 @@ Grid = Sequence[Sequence[int]]
 
 # Initial estimates. Measure these on the physical setup.
 DEFAULT_RESOLUTION_M = 0.002  # Metres per pixel in the rectified image.
-DEFAULT_ROBOT_RADIUS_M = 0.06  # Metres from the tracked point to the farthest edge.
-DEFAULT_SAFETY_MARGIN_M = 0.04  # Extra clearance at generated waypoints.
+DEFAULT_ROBOT_RADIUS_M = 0.05   # demi-largeur mesurée depuis le centre du marqueur (5 cm de chaque côté), avant 6 cm
+DEFAULT_SAFETY_MARGIN_M = 0.02  # marge en + pr placer le chemin, avant 4 cm -> passages min 15 cm au lieu de 20
+# écart max toléré au segment prévu avant d'arrêter (bruit cam, courbe au démarrage). La sécurité vient
+# de la zone bleue (le centre n'y entre jamais), pas de cette tolérance -> pas liée à la marge ci-dessus
+LEG_TOLERANCE_M = 0.04
 WAYPOINT_MARGIN_STEP_PENALTY = 8
+# chemin au milieu de l'espace libre : une case à moins de CENTER_PREF_M de la zone bleue coûte + cher
+# (jusqu'à x(1+CENTER_WEIGHT) collé au bleu) -> l'A* préfère le centre des couloirs (idée du voronoï)
+CENTER_PREF_M = 0.05
+CENTER_WEIGHT = 8.0
+SIMPLIFY_TOLERANCE_M = 0.01   # les lignes droites restent à moins de 1 cm du chemin centré
 
 
 def prepare_map(
@@ -178,12 +189,146 @@ def prepare_route(
     robot_radius_m: float = DEFAULT_ROBOT_RADIUS_M,
     safety_margin_m: float = DEFAULT_SAFETY_MARGIN_M,
 ) -> tuple[list[list[int]], list[Cell] | None]:
-    """Plan with clearance and return only detected obstacles for live checks."""
-    collision_grid = [list(row) for row in raw_grid]
-    sx, sy = start_xy
-    gx, gy = goal_xy
-    if collision_grid[sy][sx] or collision_grid[gy][gx]:
+    """Plan with clearance and return the collision grid used for live checks."""
+    # zone bleue = obstacles gonflés du rayon du thymio (+ bords de la piste) : le CENTRE du robot
+    # n'y entre jamais -> son corps ne roule jamais sur un obstacle noir (robot réduit à un point)
+    collision_grid = prepare_map(raw_grid, resolution_m=resolution_m, robot_radius_m=robot_radius_m)
+    # robot posé juste au bord de la zone (bruit cam, départ près d'un bord) : on part de la case
+    # libre la + proche, ajoutée en 1er waypoint -> le robot sort d'abord de la zone puis suit le chemin
+    # départ : jusqu'à 8 cm dans le bleu (robot reposé près d'un bord après un kidnapping), il s'en dégage
+    # vers la case libre la + proche = en s'éloignant du bord/obstacle. but : 4 cm max
+    free_start = _nearest_free(collision_grid, start_xy, ceil(0.08 / resolution_m))
+    free_goal = _nearest_free(collision_grid, goal_xy, ceil(0.04 / resolution_m))
+    if free_start is None or free_goal is None:
+        return collision_grid, None   # robot ou but vraiment dans un obstacle
+    prefix = [free_start] if free_start != start_xy else []
+    collision_grid, waypoints = _plan_free(
+        raw_grid, collision_grid, free_start, free_goal, resolution_m, robot_radius_m, safety_margin_m,
+    )
+    return collision_grid, None if waypoints is None else prefix + waypoints
+
+
+def _nearest_free(grid: Grid, cell: Cell, max_px: int) -> Cell | None:
+    # case libre la + proche (anneaux carrés croissants), None si rien à moins de max_px
+    x0, y0 = cell
+    height, width = len(grid), len(grid[0])
+    for r in range(max_px + 1):
+        ring = [(x0 + dx, y0 + dy) for dx in range(-r, r + 1) for dy in range(-r, r + 1) if max(abs(dx), abs(dy)) == r]
+        free = [(x, y) for x, y in ring if 0 <= x < width and 0 <= y < height and not grid[y][x]]
+        if free:
+            return min(free, key=lambda c: hypot(c[0] - x0, c[1] - y0))
+    return None
+
+
+def _plan_free(
+    raw_grid: Grid, collision_grid: list[list[int]], start_xy: Cell, goal_xy: Cell,
+    resolution_m: float, robot_radius_m: float, safety_margin_m: float,
+) -> tuple[list[list[int]], list[Cell] | None]:
+    """Planning once start and goal are free: path through the middle of the free space."""
+    blocked = np.asarray(collision_grid, dtype=bool)
+    # dégagement = distance (px) de chaque case libre à la zone bleue la + proche
+    clearance = cv2.distanceTransform((~blocked).astype(np.uint8), cv2.DIST_L2, 5)
+    path = _center_astar(blocked, clearance, start_xy, goal_xy, CENTER_PREF_M / resolution_m)
+    if path is None:
         return collision_grid, None
+    return collision_grid, _simplify_near_path(path, blocked, SIMPLIFY_TOLERANCE_M / resolution_m)
+
+
+def _center_astar(
+    blocked: np.ndarray, clearance: np.ndarray, start: Cell, goal: Cell, pref_px: float,
+) -> list[Cell] | None:
+    """A* 8 voisins, coût d'un pas x (1 + poids * proximité du bleu)^2 -> passe au centre des couloirs."""
+    height, width = blocked.shape
+    # surcoût par case : 0 si dégagement >= pref_px, CENTER_WEIGHT collé au bleu
+    extra = (CENTER_WEIGHT * np.clip(1.0 - clearance / pref_px, 0.0, 1.0) ** 2).tolist()
+    free = (~blocked).tolist()
+    gx, gy = goal
+    moves = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+             (1, 1, sqrt(2)), (1, -1, sqrt(2)), (-1, 1, sqrt(2)), (-1, -1, sqrt(2))]
+    best = {start: 0.0}
+    parents: dict[Cell, Cell] = {}
+    frontier = [(hypot(gx - start[0], gy - start[1]), 0.0, start)]
+    while frontier:
+        _, cost, cell = heappop(frontier)
+        if cost > best[cell]:
+            continue
+        if cell == goal:
+            path = [cell]
+            while cell in parents:
+                cell = parents[cell]
+                path.append(cell)
+            return path[::-1]
+        x, y = cell
+        for dx, dy, step in moves:
+            nx, ny = x + dx, y + dy
+            if not (0 <= nx < width and 0 <= ny < height) or not free[ny][nx]:
+                continue
+            if dx and dy and not (free[y][nx] and free[ny][x]):
+                continue                                   # pas de coupe de coin en diagonale
+            new_cost = cost + step * (1.0 + extra[ny][nx])
+            if new_cost < best.get((nx, ny), inf):
+                best[(nx, ny)] = new_cost
+                parents[(nx, ny)] = cell
+                heappush(frontier, (new_cost + hypot(gx - nx, gy - ny), new_cost, (nx, ny)))
+    return None
+
+
+def _simplify_near_path(path: list[Cell], blocked: np.ndarray, tolerance_px: float) -> list[Cell]:
+    """Douglas-Peucker : on remplace un bout du chemin centré par une ligne droite seulement si
+    aucun point du bout n'en est à + de tolerance_px (et que la ligne ne touche pas le bleu).
+    -> peu de waypoints, mais le chemin reste au milieu des couloirs."""
+    grid = blocked.astype(np.uint8).tolist()
+    keep = {0, len(path) - 1}
+    stack = [(0, len(path) - 1)]
+    while stack:
+        i, j = stack.pop()
+        if j <= i + 1:
+            continue
+        far, far_d = i, -1.0
+        for k in range(i + 1, j):
+            d = _distance_to_segment(path[k], path[i], path[j])
+            if d > far_d:
+                far, far_d = k, d
+        if far_d > tolerance_px or not _segment_is_clear(path[i], path[j], grid):
+            keep.add(far)
+            stack += [(i, far), (far, j)]
+    return [path[k] for k in sorted(keep) if k != 0]
+
+
+def _simplify_keep_clearance(path: list[Cell], blocked: np.ndarray, clearance: np.ndarray) -> list[Cell]:
+    """Lignes droites les + longues possible, mais qui gardent le dégagement du chemin A*.
+
+    Avant : la ligne la + longue rasait les coins de la zone bleue. Ici un raccourci i -> j n'est gardé
+    que si chaque point du segment est au moins aussi loin du bleu que le chemin A* entre i et j.
+    """
+    def segment_ok(i: int, j: int, need: float) -> bool:
+        (x0, y0), (x1, y1) = path[i], path[j]
+        n = max(1, ceil(hypot(x1 - x0, y1 - y0)))
+        for k in range(n + 1):
+            x, y = round(x0 + (x1 - x0) * k / n), round(y0 + (y1 - y0) * k / n)
+            if blocked[y, x] or clearance[y, x] < need:
+                return False
+        return True
+
+    waypoints, i = [], 0
+    while i < len(path) - 1:
+        j, need = i + 1, float(clearance[path[i + 1][1], path[i + 1][0]])
+        while j + 1 < len(path):
+            cand_need = min(need, float(clearance[path[j + 1][1], path[j + 1][0]]))
+            # 1 px de tolérance : la ligne droite peut passer 2 mm + près que le chemin en escalier
+            if not segment_ok(i, j + 1, cand_need - 1.0):
+                break
+            j, need = j + 1, cand_need
+        waypoints.append(path[j])
+        i = j
+    return waypoints
+
+
+def _old_plan_free(
+    raw_grid: Grid, collision_grid: list[list[int]], start_xy: Cell, goal_xy: Cell,
+    resolution_m: float, robot_radius_m: float, safety_margin_m: float,
+) -> tuple[list[list[int]], list[Cell] | None]:
+    """Ancienne planification (chemin le + court, collé aux zones bleues), gardée pr comparer."""
     waypoint_grid = prepare_map(
         raw_grid, resolution_m=resolution_m,
         robot_radius_m=robot_radius_m, safety_margin_m=safety_margin_m,
@@ -322,6 +467,55 @@ def _segment_blocker(
     return None
 
 
+def _distance_to_segment(point: tuple[float, float], a: Cell, b: Cell) -> float:
+    # distance du point au segment [a, b], en px
+    (px, py), (ax, ay), (bx, by) = point, a, b
+    dx, dy = bx - ax, by - ay
+    length2 = dx * dx + dy * dy
+    t = 0.0 if length2 == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / length2))
+    return hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def route_blocker(
+    position: tuple[float, float], leg_start: Cell | None, target: Cell, planning_grid: Grid, band_px: float,
+) -> Cell | None:
+    """Case qui bloque vraiment le robot, ou None s'il peut continuer vers target.
+
+    Avant : stop définitif dès que la ligne position -> waypoint touchait la zone bleue, même pour
+    1 cm d'écart dû au bruit cam. Maintenant on ne s'arrête que si le centre est DANS la zone bleue
+    (le corps touche un obstacle) ou si le robot s'est écarté de + de band_px du segment prévu
+    (segment vérifié avec la marge de sécurité en + au moment de planifier).
+    """
+    blocker = _segment_blocker(position, target, planning_grid)
+    if blocker is None:
+        return None
+    height, width = len(planning_grid), len(planning_grid[0])
+
+    def blocked(px: float, py: float) -> bool:
+        cx, cy = round(px), round(py)
+        return not (0 <= cy < height and 0 <= cx < width) or bool(planning_grid[cy][cx])
+
+    if blocked(*position):
+        # centre un peu DANS la zone (départ près d'un bord, bruit cam) : ok seulement si on en sort
+        # en allant vers target et que la suite est libre -> on s'éloigne, on ne s'enfonce jamais
+        dx, dy = target[0] - position[0], target[1] - position[1]
+        steps = max(1, ceil(2 * hypot(dx, dy)))          # 1 test tous les 0.5 px
+        exit_point = next(
+            ((position[0] + dx * k / steps, position[1] + dy * k / steps) for k in range(1, steps + 1)
+             if not blocked(position[0] + dx * k / steps, position[1] + dy * k / steps)),
+            None,
+        )
+        if exit_point is None:
+            return round(position[0]), round(position[1])
+        blocker = _segment_blocker(exit_point, target, planning_grid)
+        if blocker is None:
+            return None
+    # léger écart au segment prévu (bruit cam, virage) : ok, il a été vérifié avec la marge en +
+    if leg_start is not None and _distance_to_segment(position, leg_start, target) <= band_px:
+        return None
+    return blocker
+
+
 def _finish(state: NavigationState, request: MotionRequest) -> MotionRequest:
     # Keep returning the terminal request until the caller starts a new route.
     state.detour = None
@@ -332,6 +526,7 @@ def _finish(state: NavigationState, request: MotionRequest) -> MotionRequest:
 def _follow_route(
     state: NavigationState, pose: PosePixels, waypoints: Sequence[Cell],
     planning_grid: Grid, tolerance_px: float, *, advance_waypoints: bool = True,
+    route_start: Cell | None = None, band_px: float = 0.0,
 ) -> MotionRequest:
     """Advance past reached waypoints and stop at the last one."""
     position = (pose.x, pose.y)
@@ -350,7 +545,8 @@ def _follow_route(
             hold_reason = f"The segment to next waypoint {next_target} hits blocked map cell {blocker}."
 
         # Keep the current waypoint if switching early would cut a corner.
-        blocker = _segment_blocker(position, target, planning_grid)
+        leg_start = waypoints[i - 1] if i > 0 else route_start
+        blocker = route_blocker(position, leg_start, target, planning_grid, band_px)
         if blocker is None:
             return MotionRequest(Mode.SUIVRE, waypoint_xy=target, reason=hold_reason, waypoint_index=i)
         return _finish(state, MotionRequest(
@@ -362,7 +558,7 @@ def _follow_route(
 def step_navigation(
     state: NavigationState, pose: PosePixels, prox_horizontal: Sequence[int] | None,
     waypoints: Sequence[Cell] | None, planning_grid: Grid, config: LocalNavConfig,
-    *, advance_waypoints: bool = True,
+    *, advance_waypoints: bool = True, route_start: Cell | None = None,
 ) -> MotionRequest:
     """Follow the route or delegate a detour on each fresh sensor reading.
 
@@ -375,11 +571,13 @@ def step_navigation(
         return state.terminal_request
     if not waypoints or prox_horizontal is None:
         return _finish(state, MotionRequest(Mode.ARRET, reason="Trajet ou mesures absents."))
+    # écart toléré au segment prévu
+    band_px = LEG_TOLERANCE_M / config.resolution_m
 
     if state.detour is None:
         request = _follow_route(
             state, pose, waypoints, planning_grid, config.waypoint_tolerance_px,
-            advance_waypoints=advance_waypoints,
+            advance_waypoints=advance_waypoints, route_start=route_start, band_px=band_px,
         )
         # A clear front lets the waypoint request go straight to motion control.
         if request.mode is not Mode.SUIVRE or _front_level(prox_horizontal) < config.enter_threshold:
@@ -406,5 +604,5 @@ def step_navigation(
     state.detour = None
     return _follow_route(
         state, pose, waypoints, planning_grid, config.waypoint_tolerance_px,
-        advance_waypoints=advance_waypoints,
+        advance_waypoints=advance_waypoints, route_start=route_start, band_px=band_px,
     )
