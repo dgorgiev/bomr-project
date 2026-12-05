@@ -176,8 +176,8 @@ class Mission:
             clear_samples=2,
             waypoint_tolerance_px=WAYPOINT_TOLERANCE_MM / self.mm_per_px,
             resolution_m=resolution,
-            avoid_speed_m_s=0.05,
-            avoid_turn_rad_s=0.4,
+            avoid_speed_m_s=0.10,
+            avoid_turn_rad_s=0.8,
             lookahead_s=0.5,
         )
         self.controller = MotionController()
@@ -894,3 +894,4 @@ if __name__ == "__main__":
     except Exception as error:
         LOG.error("Run failed. %s", str(error) or type(error).__name__, exc_info=args.debug)
         raise SystemExit(1) from None
+
