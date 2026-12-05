@@ -373,6 +373,17 @@ class Mode(Enum):
     ARRET = "arrêt"
     ARRIVE = "arrivé"
 
+    @property
+    def label(self) -> str:
+        """Return the English mode text for logs and the demo display."""
+        return {
+            Mode.SUIVRE: "following route",
+            Mode.EVITER: "avoiding obstacle",
+            Mode.REJOINDRE: "rejoining route",
+            Mode.ARRET: "stopped",
+            Mode.ARRIVE: "arrived",
+        }[self]
+
 
 @dataclass(frozen=True)
 class PosePixels:
@@ -570,7 +581,7 @@ def step_navigation(
     if state.terminal_request is not None:
         return state.terminal_request
     if not waypoints or prox_horizontal is None:
-        return _finish(state, MotionRequest(Mode.ARRET, reason="Trajet ou mesures absents."))
+        return _finish(state, MotionRequest(Mode.ARRET, reason="Route or proximity readings are missing."))
     # écart toléré au segment prévu
     band_px = LEG_TOLERANCE_M / config.resolution_m
 
@@ -592,7 +603,7 @@ def step_navigation(
             pose, prox_horizontal, waypoints, state.waypoint_index, planning_grid, config
         )
         if state.detour is None:
-            return _finish(state, MotionRequest(Mode.ARRET, reason="Aucun côté libre pour le détour."))
+            return _finish(state, MotionRequest(Mode.ARRET, reason="Neither side is clear for a detour."))
 
     result = step_local_navigation(state.detour, pose, prox_horizontal, waypoints, planning_grid, config)
 
