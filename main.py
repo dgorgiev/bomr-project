@@ -515,6 +515,8 @@ class Preview:
     ROBOT_COLOR = (255, 200, 50)
     OBSTACLE_COLOR = (65, 70, 245)
     CLEARANCE_COLOR = (235, 105, 35)
+    ROUTE_COLOR = (165, 245, 82)
+    ROUTE_OUTLINE_COLOR = (28, 34, 27)
     WAYPOINT_COLOR = (95, 220, 105)
     TARGET_COLOR = (55, 240, 255)
     GOAL_COLOR = (220, 105, 245)
@@ -592,6 +594,7 @@ class Preview:
             (476, 423, f"Waypoint ({tolerance_mm:g} mm)", self.WAYPOINT_COLOR),
             (630, 423, "Active waypoint", self.TARGET_COLOR),
             (784, 423, "Goal", self.GOAL_COLOR),
+            (843, 423, "Planned path", self.ROUTE_COLOR),
         )
         for x, y, label, color in entries:
             cv2.rectangle(canvas, (x, y - 9), (x + 9, y), color, cv2.FILLED)
@@ -631,7 +634,8 @@ class Preview:
         waypoints = mission.waypoints or []
         if waypoints and mission.route_start is not None:
             route = np.array([mission.route_start, *waypoints], dtype=np.int32)
-            cv2.polylines(image, [route], False, (235, 235, 235), 1, cv2.LINE_AA)
+            cv2.polylines(image, [route], False, self.ROUTE_OUTLINE_COLOR, 7, cv2.LINE_AA)
+            cv2.polylines(image, [route], False, self.ROUTE_COLOR, 3, cv2.LINE_AA)
 
         goal = mission.goal if waypoints else result.goal_xy or mission.goal
         tolerance_px = max(1, round(mission.nav_config.waypoint_tolerance_px))

@@ -20,7 +20,7 @@ Cell: TypeAlias = tuple[int, int]
 class VisionConfig:
     """Physical arena dimensions and the marker and obstacle detection settings."""
 
-    map_size_cm: tuple[float, float] = (60.0, 60.0)
+    map_size_cm: tuple[float, float] = (84.0, 84.0)
     px_per_cm: float = 5.0
     aruco_dict: str = "DICT_4X4_50"
     robot_marker_id: int = 0
@@ -40,7 +40,7 @@ class VisionConfig:
     # obstacle = pixel + sombre que ratio * luminosité de la feuille autour (pas de seuil fixe)
     # mesuré sur la piste : obstacles 0.08-0.32 x la feuille, ombre du robot 0.5-0.6, feuille à l'ombre 0.93
     # -> 0.45 garde les obstacles et ignore l'ombre (0.6 transformait l'ombre du robot en obstacle)
-    obstacle_ratio_max: float = 0.45
+    obstacle_ratio_max: float = 0.80
     background_kernel_cm: float = 25.0     # zone pr estimer la feuille, + grand que le + petit côté d'un obstacle (10 cm)
     min_obstacle_area_cm2: float = 4.0
     blind_brightness_max: float = 25.0
