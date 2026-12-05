@@ -94,8 +94,8 @@ class Camera:
             if not device.open(self.index, backend):
                 raise RuntimeError(f"Cannot open camera {self.index}. Check the camera index and permissions.")
             # 640x480 par défaut, + de pixels = marqueurs mieux détectés
-            device.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-            device.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            #device.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+            #device.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
             LOG.info("Camera %d opened. Waiting for its first frame.", self.index)
             while not self._halt.is_set():
                 ok, frame = device.read()
@@ -171,14 +171,14 @@ class Mission:
         resolution = vision.resolution_m
         self.mm_per_px = 1000 * resolution
         self.nav_config = LocalNavConfig(
-            enter_threshold=1800,
-            exit_threshold=900,
-            clear_samples=3,
+            enter_threshold=2000,
+            exit_threshold=1200,
+            clear_samples=2,
             waypoint_tolerance_px=WAYPOINT_TOLERANCE_MM / self.mm_per_px,
             resolution_m=resolution,
-            avoid_speed_m_s=0.04,
+            avoid_speed_m_s=0.10,
             avoid_turn_rad_s=0.8,
-            lookahead_s=0.35,
+            lookahead_s=0.5,
         )
         self.controller = MotionController()
         self.nav_state = nav.NavigationState()
@@ -442,7 +442,7 @@ class Mission:
         pose_px = nav.PosePixels(x / self.mm_per_px, -y / self.mm_per_px, heading)
         request = nav.step_navigation(
             self.nav_state, pose_px, proximity, self.waypoints, self.planning_grid, self.nav_config,
-            advance_waypoints=False, route_start=self.route_start,
+            route_start=self.route_start,
         )
         self.mode = request.mode
         index = request.waypoint_index
@@ -894,3 +894,4 @@ if __name__ == "__main__":
     except Exception as error:
         LOG.error("Run failed. %s", str(error) or type(error).__name__, exc_info=args.debug)
         raise SystemExit(1) from None
+
