@@ -275,7 +275,13 @@ def show_route(raw, start, goal, grid, waypoints, cfg):
     # A constant clearance at the preference removes the penalty on the same grid.
     uniform = np.full_like(clearance, preferred)
     baseline = nav._center_astar(blocked, uniform, start, goal, preferred)
-    for label, route in [("Distance only", baseline), ("With clearance", pixel_path)]:
+    previous_preference = 0.15 / cfg.resolution_m
+    previous = nav._center_astar(blocked, clearance, start, goal, previous_preference)
+    for label, route in [
+        ("Distance only", baseline),
+        ("5 cm preference", pixel_path),
+        ("15 cm preference", previous),
+    ]:
         points = np.asarray(route)
         length = np.linalg.norm(np.diff(points, axis=0), axis=1).sum() * cm_per_px
         nearest = clearance[points[:, 1], points[:, 0]].min() * cm_per_px
@@ -287,14 +293,16 @@ def show_route(raw, start, goal, grid, waypoints, cfg):
     height, width = layers.shape
     extent = np.array([-0.5, width - 0.5, height - 0.5, -0.5]) * cm_per_px
     path_cm = np.asarray(pixel_path) * cm_per_px
+    baseline_cm = np.asarray(baseline) * cm_per_px
     route_cm = np.asarray([start] + waypoints) * cm_per_px
 
     fig, (arena, detail) = plt.subplots(1, 2, figsize=(10, 4.8), dpi=140)
     for ax in (arena, detail):
         ax.imshow(layers, cmap=colors, vmin=0, vmax=2, extent=extent, interpolation="nearest")
-        ax.plot(*path_cm.T, color="#cc680a", lw=2.5, label="A* pixel path")
+        ax.plot(*path_cm.T, color="#cc680a", lw=2.5, label="A* with 5 cm preference")
         ax.plot(*route_cm.T, "o-", color="#11385a", ms=5, lw=1.5, label="Waypoint route")
         ax.set(xlabel="x (cm)", ylabel="y (cm)")
+    arena.plot(*baseline_cm.T, "--", color="#006d62", lw=1.7, label="A* distance only")
     for point, name in [(route_cm[0], "Start"), (route_cm[-1], "Goal")]:
         arena.annotate(name, point, xytext=(5, 5), textcoords="offset points")
     arena.add_patch(plt.Rectangle((23, 14), 12, 10, fill=False, ls="--", ec="#445468"))
@@ -303,8 +311,8 @@ def show_route(raw, start, goal, grid, waypoints, cfg):
     detail.set_title("B   Bend inside the dashed box", loc="left")
     paths, _ = arena.get_legend_handles_labels()
     zones = [Patch(color=colors(2), label="Fixed obstacle"), Patch(color=colors(1), label="Collision zone")]
-    fig.legend(handles=zones + paths, loc="lower center", ncol=4, frameon=False)
-    fig.tight_layout(rect=(0, 0.10, 1, 1))
+    fig.legend(handles=zones + paths, loc="lower center", ncol=3, frameon=False)
+    fig.tight_layout(rect=(0, 0.14, 1, 1))
     plt.show()
 
 
