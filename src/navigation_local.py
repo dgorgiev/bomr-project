@@ -203,7 +203,6 @@ def _step_detour_motion(
     course_error: float, config: LocalNavConfig,
 ) -> tuple[Velocity, str]:
     """Use the sensor-based steering decision as a pivot followed by a straight leg."""
-    velocity, reason = _avoidance_velocity(front, flank, sign, course_error, config)
     xy = (pose.x, pose.y)
     flank_close = flank >= config.enter_threshold
     tolerance = pi / 90  # Treat a heading error under two degrees as aligned.
@@ -218,6 +217,7 @@ def _step_detour_motion(
         return Velocity(0, sign * config.avoid_turn_rad_s), "Turning in place until the centre sensors clear"
 
     state.front_pivoting = False
+    velocity, reason = _avoidance_velocity(flank, sign, course_error, config)
     if velocity.forward_m_s <= 0.0:
         return velocity, reason
 

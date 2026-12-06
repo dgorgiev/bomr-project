@@ -389,6 +389,5 @@ def step_navigation(
     state.waypoint_index = result  # Local avoidance returns the waypoint it reached.
     state.detour = None
     return _follow_route(
-        state, pose, waypoints, planning_grid, config.waypoint_tolerance_px,
-        advance_waypoints=advance_waypoints, route_start=route_start, band_px=band_px,
+        state, pose, waypoints, planning_grid, route_start, band_px,
     )
