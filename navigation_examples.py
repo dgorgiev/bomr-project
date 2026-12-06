@@ -304,6 +304,7 @@ def show_route(raw, start, goal, grid, waypoints, cfg):
 
 
 def replay(step_navigation, cfg):
+    """Show and check the local navigation decisions for a sequence of test inputs."""
     # Each row gives a test pose and the two right-front readings (indices 3 and 4).
     # The other sensors are zero. The target is east of the starting point.
     clear_grid = np.zeros((420, 420), dtype=int).tolist()
@@ -324,16 +325,35 @@ def replay(step_navigation, cfg):
         (155, 170, face_target, 0, 0),
         (300, 200, face_target, 0, 0), # Supply a pose at the waypoint.
     ]
+    print(f"Clear-grid replay. Route (px) {test_route}")
+    print("Supplied poses show (x, y) in px and heading in rad.")
+    print(f"Right IR 3/4 shown. Other readings are 0. Trigger ≥ {cfg.enter_threshold}.")
+    print("Actions show a target (px) or speed (m/s) / turn (rad/s).")
+
     modes = []
-    for px, py, theta, inner, outer in test_inputs:
+    for step, (px, py, theta, inner, outer) in enumerate(test_inputs, start=1):
         sensor_values = [0, 0, 0, inner, outer, 0, 0]
         request = step_navigation(
             test_state, nav.PosePixels(px, py, theta), sensor_values,
             test_route, clear_grid, cfg, route_start=(100, 200)
         )
-        if not modes or modes[-1] != request.mode.name:
-            modes.append(request.mode.name)
+        mode = request.mode.name
+        action = ""
+        if request.waypoint_xy is not None:
+            action = f" → {request.waypoint_xy}"
+        elif request.velocity is not None:
+            velocity = request.velocity
+            action = f" → {velocity.forward_m_s:.2f}/{velocity.turn_rad_s:+.2f}"
+        print(f"{step:02d} {mode:9} ({px}, {py}) {theta:+.2f} IR {inner}/{outer}{action}")
+        if modes and modes[-1] == "REJOINDRE" and mode == "EVITER":
+            print("    Return interrupted. Avoidance resumed.")
+        if request.reason:
+            print(f"    {request.reason}")
+        if not modes or modes[-1] != mode:
+            modes.append(mode)
 
-    assert modes == ["SUIVRE", "EVITER", "REJOINDRE", "EVITER", "REJOINDRE", "SUIVRE"]
-    assert test_state.detour is None and request.waypoint_xy == test_route[0]
+    expected_modes = ["SUIVRE", "EVITER", "REJOINDRE", "EVITER", "REJOINDRE", "SUIVRE"]
+    assert modes == expected_modes, f"Unexpected mode sequence: {modes}"
+    assert test_state.detour is None and request.waypoint_xy == test_route[0], "Route following did not resume."
+    print("Replay passed. Mode sequence matched and following resumed.")
     print(" → ".join(modes))
