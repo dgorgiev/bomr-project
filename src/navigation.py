@@ -176,6 +176,17 @@ class Mode(Enum):
     ARRET = "arrêt"
     ARRIVE = "arrivé"
 
+    @property
+    def label(self) -> str:
+        """Return the English mode text for logs and the demo display."""
+        return {
+            Mode.SUIVRE: "following route",
+            Mode.EVITER: "avoiding obstacle",
+            Mode.REJOINDRE: "rejoining route",
+            Mode.ARRET: "stopped",
+            Mode.ARRIVE: "arrived",
+        }[self]
+
 
 @dataclass(frozen=True)
 class PosePixels:
@@ -338,15 +349,18 @@ def _follow_route(
 def step_navigation(
     state: NavigationState, pose: PosePixels, prox_horizontal: Sequence[int] | None,
     waypoints: Sequence[Cell] | None, planning_grid: Grid, config: LocalNavConfig,
-    *, route_start: Cell | None = None,
+    *, advance_waypoints: bool = False, route_start: Cell | None = None,
 ) -> MotionRequest:
     """Follow the route or delegate a detour on each fresh sensor reading.
 
     Keep the same state, grid, and waypoints for the current route. Pass
     the latest pose and proximity readings on each call; None means the
     proximity readings are unavailable. Motion control advances waypoints
-    during normal route following.
+    during normal route following, so callers may only pass
+    advance_waypoints=False.
     """
+    if advance_waypoints:
+        raise ValueError("Motion control advances waypoints along the route.")
     if state.terminal_request is not None:
         return state.terminal_request
     if not waypoints or prox_horizontal is None:
