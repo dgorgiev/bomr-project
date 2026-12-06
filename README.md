@@ -2,14 +2,14 @@
 
 Our Thymio uses an overhead camera and its onboard sensors to navigate a printed arena, avoid obstacles, and reach a goal.
 
-## Task assignment
+## Contributions
 
-| Task | Description | Assignee |
+| Assignee | Task | SCIPER |
 | --- | --- | --- |
-| Motion control | Wheel odometry, actuator control, motion estimation | Mamoun |
-| Vision | Mapping, target and obstacle detection, and robot tracking,  | Emma, David |
-| Pose estimation | Sensor fusion and state estimation using filtering techniques | Mamoun |
-| Navigation | Path planning, local obstacle avoidance, and global route execution | Viktor |
+| Mamoun | Motion control and filtering | 376698 |
+| Emma | Mapping and obstacle detection | 362698 |
+| David | Robot tracking and integration  | 362628 |
+| Viktor | Local and global navigation | 380517 |
 
 ## Interaction map
 
