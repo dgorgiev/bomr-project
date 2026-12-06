@@ -275,19 +275,6 @@ def show_route(raw, start, goal, grid, waypoints, cfg):
     # A constant clearance at the preference removes the penalty on the same grid.
     uniform = np.full_like(clearance, preferred)
     baseline = nav._center_astar(blocked, uniform, start, goal, preferred)
-    previous_preference = 0.15 / cfg.resolution_m
-    previous = nav._center_astar(blocked, clearance, start, goal, previous_preference)
-    for label, route in [
-        ("Distance only", baseline),
-        ("5 cm preference", pixel_path),
-        ("15 cm preference", previous),
-    ]:
-        points = np.asarray(route)
-        length = np.linalg.norm(np.diff(points, axis=0), axis=1).sum() * cm_per_px
-        nearest = clearance[points[:, 1], points[:, 0]].min() * cm_per_px
-        print(f"{label:15}  Length {length:5.1f} cm   Minimum grid clearance {nearest:.1f} cm")
-    print(f"{len(pixel_path)} path cells → {len(waypoints)} waypoints. All straight legs pass the collision check.")
-
     colors = ListedColormap(["#fafaf6", "#94b7ee", "#bb4035"])
     layers = np.where(raw, 2, blocked.astype(int))
     height, width = layers.shape
