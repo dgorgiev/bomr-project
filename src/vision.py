@@ -31,17 +31,13 @@ class VisionConfig:
     calib_warn_cm: float = 1.0
     aruco_max_width: int = 1600
     marker_mask_margin_cm: float = 1.5
-    robot_mask_radius_cm: float = 11.0     # plus utilisé (remplacé par la forme du robot ci-dessous)
-    # forme du thymio mesurée depuis le centre du marqueur : on l'ignore pr la carte (+ son ombre)
+    robot_mask_radius_cm: float = 11.0
     robot_front_cm: float = 7.5
     robot_back_cm: float = 3.5
     robot_half_width_cm: float = 5.0
-    robot_shadow_cm: float = 5.0           # marge autour du robot, l'ombre était vue comme un obstacle
-    # obstacle = pixel + sombre que ratio * luminosité de la feuille autour (pas de seuil fixe)
-    # mesuré sur la piste : obstacles 0.08-0.32 x la feuille, ombre du robot 0.5-0.6, feuille à l'ombre 0.93
-    # -> 0.45 garde les obstacles et ignore l'ombre (0.6 transformait l'ombre du robot en obstacle)
-    obstacle_ratio_max: float = 0.80
-    background_kernel_cm: float = 25.0     # zone pr estimer la feuille, + grand que le + petit côté d'un obstacle (10 cm)
+    robot_shadow_cm: float = 5.0
+    obstacle_ratio_max: float = 0.50
+    background_kernel_cm: float = 25.0
     min_obstacle_area_cm2: float = 4.0
     blind_brightness_max: float = 25.0
     blind_std_max: float = 12.0
@@ -275,11 +271,9 @@ def _obstacle_grid(top_view: Image, ignore: Image, config: VisionConfig) -> Imag
     """Keep dark obstacle footprints. Navigation adds robot clearance."""
     brightness = cv2.cvtColor(top_view, cv2.COLOR_BGR2HSV)[:, :, 2]
     blurred = cv2.GaussianBlur(brightness, (5, 5), 0)
-    # luminosité de la feuille autour de chaque pixel : max local (efface les obstacles) puis lissage
     k = round(config.background_kernel_cm * config.px_per_cm) | 1
     background = cv2.dilate(blurred, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
     background = cv2.GaussianBlur(background, (0, 0), k / 4)
-    # relatif à la feuille -> marche aussi à l'ombre ou si la lumière change
     dark = blurred.astype(np.float32) < config.obstacle_ratio_max * background.astype(np.float32)
     mask = dark.astype(np.uint8) * 255
     mask[ignore != 0] = 0
