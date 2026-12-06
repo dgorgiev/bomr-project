@@ -364,7 +364,7 @@ class Mission:
                 return None
             self._lifted = False
             LOG.warning("Robot put down at (%.0f, %.0f) mm: replanning from here.", measurement[0], measurement[1])
-            self.filter = PoseEKF(measurement, captured_at=captured_at)   # kalman recalé sur la cam
+            self.filter = PoseEKF(measurement)   # kalman recalé sur la cam
             self._forget_route()
             self.last_pose_at = captured_at
             if observation is not None:
@@ -374,11 +374,11 @@ class Mission:
         update_status = UpdateStatus.NO_MEASUREMENT
         if self.filter is None:
             if measurement is not None:
-                self.filter = PoseEKF(measurement, captured_at=captured_at)
+                self.filter = PoseEKF(measurement)
                 update_status = UpdateStatus.ACCEPTED
         else:
             v, omega = self.controller.wheels_to_unicycle(*wheels)
-            update_status = self.filter.step(v, omega, dt, measurement, captured_at=captured_at)
+            update_status = self.filter.step(v, omega, dt, measurement)
 
         if update_status in (UpdateStatus.ACCEPTED, UpdateStatus.KIDNAPPED):
             self.last_pose_at = captured_at
