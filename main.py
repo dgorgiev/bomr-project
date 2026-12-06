@@ -325,7 +325,7 @@ class Mission:
 
         LOG.info(
             "Navigation %s at (%.1f, %.1f) px. Route index %d. Target %s. Front proximity %d (trigger %d). %s",
-            request.mode.label, pose.x, pose.y, index + 1, request.waypoint_xy,
+            request.mode.name, pose.x, pose.y, index + 1, request.waypoint_xy,
             max(proximity[:5]), self.nav_config.enter_threshold, request.reason or "",
         )
         if request.velocity is not None:
@@ -575,7 +575,7 @@ class Preview:
         self._panel(canvas, 12, "Raw camera", raw)
         self._panel(canvas, 476, "Rectified arena", self._arena(result, mission))
         self._legend(canvas, mission)
-        status = f"Driving  |  {mission.mode.label}" if mission.driving else mission.status
+        status = f"Driving  |  {mission.mode.name}" if mission.driving else mission.status
         if mission.filter is not None:
             std = mission.filter.position_std
             # cam cachée -> on roule sur le kalman, on montre son incertitude qui grandit
@@ -749,7 +749,7 @@ async def run(
         status = mission.status
         if command is not None:
             status = (
-                f"Driving ({mission.mode.label}), waypoint {command.waypoint_index + 1}/"
+                f"Driving {mission.mode.name}, waypoint {command.waypoint_index + 1}/"
                 f"{len(mission.waypoints or ())}, controller {command.mode.name}."
             )
         if status != last_status or now >= next_status_log:

@@ -119,10 +119,9 @@ def start_local_avoidance(
             if _straight_motion_is_clear(probe, distance_m, planning_grid, config.resolution_m):
                 target_x, target_y = waypoints[waypoint_index]
                 heading = atan2(pose.y - target_y, target_x - pose.x)
-                side_label = "left" if side is DetourSide.GAUCHE else "right"
                 LOG.debug(
                     "Detour side %s: clear diagonal probe for %.0f mm (left IR %d, right IR %d).",
-                    side_label, distance_m * 1000, left_level, right_level,
+                    side.value, distance_m * 1000, left_level, right_level,
                 )
                 return LocalNavState(
                     side, heading, waypoint_index,
@@ -283,7 +282,7 @@ def step_local_navigation(
         target = waypoints[index]
         if front_level < config.enter_threshold:
             if not _segment_is_clear(xy, target, planning_grid):
-                return MotionRequest(Mode.ARRET, reason="The segment back to the route is blocked on the map.")
+                return MotionRequest(Mode.ARRET, reason="Le segment de reprise est bloqué sur la carte.")
             if _waypoint_reached(pose, target, config.waypoint_tolerance_px):
                 return index
             request = _checked_rejoin_request(state, pose, target, index, front_level, config)

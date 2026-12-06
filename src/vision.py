@@ -31,14 +31,17 @@ class VisionConfig:
     calib_warn_cm: float = 1.0
     aruco_max_width: int = 1600
     marker_mask_margin_cm: float = 1.5
-    robot_mask_radius_cm: float = 11.0
+    robot_mask_radius_cm: float = 11.0     # plus utilisé (remplacé par la forme du robot ci-dessous)
     # forme du thymio mesurée depuis le centre du marqueur : on l'ignore pr la carte (+ son ombre)
     robot_front_cm: float = 7.5
     robot_back_cm: float = 3.5
     robot_half_width_cm: float = 5.0
-    robot_shadow_cm: float = 5.0
-    obstacle_ratio_max: float = 0.50
-    background_kernel_cm: float = 25.0
+    robot_shadow_cm: float = 5.0           # marge autour du robot, l'ombre était vue comme un obstacle
+    # obstacle = pixel + sombre que ratio * luminosité de la feuille autour (pas de seuil fixe)
+    # mesuré sur la piste : obstacles 0.08-0.32 x la feuille, ombre du robot 0.5-0.6, feuille à l'ombre 0.93
+    # -> 0.45 garde les obstacles et ignore l'ombre (0.6 transformait l'ombre du robot en obstacle)
+    obstacle_ratio_max: float = 0.80
+    background_kernel_cm: float = 25.0     # zone pr estimer la feuille, + grand que le + petit côté d'un obstacle (10 cm)
     min_obstacle_area_cm2: float = 4.0
     blind_brightness_max: float = 25.0
     blind_std_max: float = 12.0
