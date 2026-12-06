@@ -1,5 +1,7 @@
 # bomr-project
 
+Our Thymio uses an overhead camera and its onboard sensors to navigate a printed arena, avoid obstacles, and reach a goal.
+
 ## Task assignment
 
 | Task | Description | Assignee |
@@ -29,4 +31,8 @@ flowchart LR
     linkStyle default stroke:#3b3b3b,stroke-width:1.5px
 ```
 
+## Demo
 
+[![Video 1 — Thymio navigating around an obstacle](./assets/recording-1-x2.webp)](./assets/recording-1-x2.webp)
+
+[Open Video 1](./assets/recording-1-x2.webp)
