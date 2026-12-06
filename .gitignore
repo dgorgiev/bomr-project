@@ -1,3 +1,13 @@
 *.DS_Store
 __pycache__/
 *.pyc
+
+# fichiers locaux (tests, calibration, graphes) : pas sur github
+runs/
+main_graphs.py
+calibrate.py
+camera_motion_test.py
+odometry_test.py
+ground_check.py
+plot_kp.py
+plot_run.py

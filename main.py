@@ -19,25 +19,21 @@ import numpy as np
 from tdmclient import ClientAsync
 
 from src import navigation as nav
-from src.kalman import PoseEKF, UpdateStatus
-from src.motion_control import Mode as MotionMode
+from src.kalman import PoseEKF, UpdateStatus   # [Kalman] pose filter (wheels + camera)
+from src.motion_control import Mode as MotionMode   # [Motion control] waypoint follower + Thymio driver
 from src.motion_control import MotionCommand, MotionController, Pose, ThymioDriver
 from src.navigation_local import LocalNavConfig
 from src.vision import Image, Vision, VisionConfig, VisionResult
 
-CONTROL_PERIOD_S = 0.05
-CAMERA_POSE_TIMEOUT_S = 0.4
-# cam cachée : le robot continue avec la pose du kalman (odométrie seule) tant que l'incertitude
-# reste petite. stop si incertitude > BLIND_MAX_STD_MM ou cam cachée + de BLIND_MAX_S (sécurité)
-MAP_CHANGE_CONFIRM_S = 1.0   # cam bougée / but bougé : doit durer 1 s avant d'arrêter (main devant la cam)
-# kidnapping par les capteurs de sol : soulevé = les 2 capteurs < LIFT_THRESHOLD pdt LIFT_CONFIRM_S
-# (à fixer avec ground_check.py : en l'air ~0, sur la feuille + grand). --lift-threshold 0 = désactivé
-LIFT_THRESHOLD = 60          # mesuré (ground_check.py) : blanc ~1018, obstacle noir 126-182, en l'air 2-7 (pic à 30)
+CONTROL_PERIOD_S = 0.05      # [Kalman + Motion control] loop period: 1 Kalman step + 1 controller step (20 Hz)
+CAMERA_POSE_TIMEOUT_S = 0.4  # camera pose older than this = camera hidden ([Kalman] then runs on the wheels only)
+# camera hidden: the robot keeps driving on the [Kalman] pose (odometry only), no time limit
+MAP_CHANGE_CONFIRM_S = 1.0   # camera / goal moved: must last 1 s before stopping (hand in front of the camera)
+# kidnapping by the ground sensors: lifted = both sensors < LIFT_THRESHOLD for LIFT_CONFIRM_S
+# --lift-threshold 0 = disabled
+LIFT_THRESHOLD = 60          # measured: white sheet ~1018, black obstacle 126-182, in the air 2-7 (peak 30)
 LIFT_CONFIRM_S = 0.15
-PUT_DOWN_CONFIRM_S = 0.5     # reposé depuis 0.5 s avant de replanifier (le temps de lâcher le robot)
-# (réglables avec --blind-max-s / --blind-max-std-mm) calcul : ±50 mm après ~5 s en roulant, ±120 mm après ~11 s
-BLIND_MAX_S = 15.0
-BLIND_MAX_STD_MM = 120.0
+PUT_DOWN_CONFIRM_S = 0.5     # put down for 0.5 s before replanning (time to let go of the robot)
 MOTOR_TIMEOUT_S = 0.5
 WAYPOINT_TOLERANCE_MM = 5.0
 STARTUP_TIMEOUT_S = 8.0
@@ -70,10 +66,19 @@ class Camera:
         self._halt = Event()
         self._frame: tuple[float, Image] | None = None
         self._error: str | None = None
+        self._count, self._count_since = 0, monotonic()   # to measure the real frames per second
         self._thread = Thread(target=self._capture, name="camera", daemon=True)
 
     def start(self) -> None:
         self._thread.start()
+
+    def fps(self) -> float:
+        # frames/s received since the last call ([Kalman] the camera trust % depends on it)
+        with self._lock:
+            now = monotonic()
+            rate = self._count / max(now - self._count_since, 1e-6)
+            self._count, self._count_since = 0, now
+        return rate
 
     def latest(self) -> tuple[float, Image] | None:
         with self._lock:
@@ -89,19 +94,18 @@ class Camera:
     def _capture(self) -> None:
         device = cv2.VideoCapture()
         try:
-            # sous windows le backend par défaut (MSMF) met ~9s à ouvrir la cam -> DSHOW (0.5s)
+            # on Windows the default backend (MSMF) takes ~9 s to open the camera -> DSHOW (0.5 s)
             backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
             if not device.open(self.index, backend):
                 raise RuntimeError(f"Cannot open camera {self.index}. Check the camera index and permissions.")
-            # 640x480 par défaut, + de pixels = marqueurs mieux détectés
-            #device.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-            #device.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            # default camera settings (resolution, format, fps)
             LOG.info("Camera %d opened. Waiting for its first frame.", self.index)
             while not self._halt.is_set():
                 ok, frame = device.read()
                 if ok and frame is not None and frame.size:
                     with self._lock:
                         self._frame = monotonic(), frame
+                        self._count += 1
                 else:
                     self._halt.wait(CONTROL_PERIOD_S)
         except (cv2.error, RuntimeError) as error:
@@ -115,15 +119,16 @@ class Camera:
 class AcknowledgedThymioDriver(ThymioDriver):
     """Check that Device Manager accepts each motor command."""
 
-    # + capteurs de sol : robot soulevé = ils ne voient plus le sol (kidnapping)
+    # [Motion control] extends ThymioDriver (motion_control.py): checked motor commands + ground sensors
+    # + ground sensors: robot lifted = they no longer see the floor (kidnapping)
     VARIABLES = ThymioDriver.VARIABLES | {"prox.ground.delta"}
 
     def ground(self) -> list[int]:
-        # (gauche, droite), ~0 en l'air, grand sur la feuille blanche
+        # (left, right), ~0 in the air, large on the white sheet
         return list(self.node.v.prox.ground.delta)
 
-    # le thymio allume tout seul les leds rouges des capteurs (+ cercle, boutons...).
-    # appeler leds.xxx dans un programme coupe ce mode auto -> on charge ce mini programme au début
+    # the Thymio turns on the red sensor LEDs by itself (+ circle, buttons...).
+    # calling leds.xxx in a program disables this auto mode -> this small program is loaded at start
     LEDS_OFF_PROGRAM = """
 call leds.prox.h(0, 0, 0, 0, 0, 0, 0, 0)
 call leds.prox.v(0, 0)
@@ -164,10 +169,8 @@ call leds.bottom.right(0, 0, 0)
 class Mission:
     """Fuse robot feedback, plan one route per scan, and gate motor commands."""
 
-    def __init__(self, vision: Vision, marker_offset_mm: float = 0.0) -> None:
+    def __init__(self, vision: Vision) -> None:
         self.vision = vision
-        # distance centre du marqueur -> centre des roues, + si le marqueur est derrière l'axe
-        self.marker_offset_mm = marker_offset_mm
         resolution = vision.resolution_m
         self.mm_per_px = 1000 * resolution
         self.nav_config = LocalNavConfig(
@@ -180,10 +183,10 @@ class Mission:
             avoid_turn_rad_s=0.4,
             lookahead_s=0.5,
         )
-        self.controller = MotionController()
+        self.controller = MotionController()   # [Motion control] follows the waypoints
         self.nav_state = nav.NavigationState()
-        self.filter: PoseEKF | None = None
-        self.last_pose_at: float | None = None
+        self.filter: PoseEKF | None = None     # [Kalman] created at the first camera pose
+        self.last_pose_at: float | None = None   # time of the last camera pose accepted by the Kalman
         self.planning_grid: nav.Grid | None = None
         self.waypoints: list[nav.Cell] | None = None
         self.route_start: nav.Cell | None = None
@@ -195,17 +198,13 @@ class Mission:
         self._last_nav_decision: tuple[nav.Mode, int, nav.Cell | None, str | None] | None = None
 
     def _tracking_is_fresh(self, now: float) -> bool:
+        # True if the Kalman got a camera pose recently (camera not hidden)
         return self.last_pose_at is not None and now - self.last_pose_at <= CAMERA_POSE_TIMEOUT_S
 
     def _pose_is_trustworthy(self, now: float) -> bool:
-        # cam ok, ou cam cachée depuis peu ET kalman encore précis (odométrie seule)
-        if self._tracking_is_fresh(now):
-            return True
-        return (
-            self.filter is not None and self.last_pose_at is not None
-            and now - self.last_pose_at <= BLIND_MAX_S
-            and self.filter.position_std <= BLIND_MAX_STD_MM
-        )
+        # camera ok, or camera hidden -> [Kalman] on odometry only, no time limit
+        # (the camera only needs to have seen the robot once to start the Kalman)
+        return self._tracking_is_fresh(now) or (self.filter is not None and self.last_pose_at is not None)
 
     def _stop_for_map_change(self, reason: str) -> None:
         LOG.warning("Robot stopped: %s", reason)
@@ -213,12 +212,12 @@ class Mission:
         # Retain the grid so the app waits for an explicit Rescan.
         self.waypoints = None
         self.target = None
-        self.controller.set_path(())
+        self.controller.set_path(())   # [Motion control] empty path -> stops
         self.status = reason
 
     def _persists(self, name: str, condition: bool, at: float) -> bool:
-        # vrai seulement si la condition dure depuis + de MAP_CHANGE_CONFIRM_S
-        # (une main devant la cam cache/déforme des coins 1 image -> ne doit pas tout arrêter)
+        # True only if the condition has lasted more than MAP_CHANGE_CONFIRM_S
+        # (a hand in front of the camera hides/distorts corners for 1 frame -> must not stop everything)
         since = getattr(self, "_since", {})
         self._since = since
         if not condition:
@@ -240,7 +239,7 @@ class Mission:
         if self._persists("goal", moved, now):
             self._stop_for_map_change("Goal marker moved. Rescan the arena.")
 
-        # (avant : cam cachée -> last_pose_at = None -> stop immédiat ; maintenant le kalman prend le relais)
+        # robot not seen -> no measurement: the [Kalman] keeps going on odometry alone
         robot = result.robot_pose
         if robot is None:
             if self.planning_grid is None:
@@ -252,14 +251,8 @@ class Mission:
                     self.status = f"Waiting for robot marker {self.vision.config.robot_marker_id}."
             return None
 
-        x_px, y_px = self._robot_center_px(robot)
-        return x_px * self.mm_per_px, -y_px * self.mm_per_px, robot.heading_rad
-
-    def _robot_center_px(self, robot) -> tuple[float, float]:
-        # la cam voit le marqueur, pas le centre des roues (point autour duquel le robot tourne)
-        # -> on avance de marker_offset_mm dans la direction du robot (y image vers le bas)
-        d = self.marker_offset_mm / self.mm_per_px
-        return robot.x + d * cos(robot.heading_rad), robot.y - d * sin(robot.heading_rad)
+        # [Kalman] camera measurement z = (x mm, y mm, theta rad), y flipped (image y down -> arena y up)
+        return robot.x * self.mm_per_px, -robot.y * self.mm_per_px, robot.heading_rad
 
     def _plan(self, result: VisionResult) -> None:
         goal = result.goal_xy or self.goal
@@ -270,10 +263,10 @@ class Mission:
         if result.raw_grid is None or robot is None:
             return
         height, width = result.raw_grid.shape
-        cx, cy = self._robot_center_px(robot)
+        cx, cy = robot.x, robot.y
         self.route_start = min(max(round(cx), 0), width - 1), min(max(round(cy), 0), height - 1)
         self.goal = goal
-        # pendant les nouvelles tentatives (pas de chemin), on ne remplit pas le terminal
+        # while retrying (no route), don't flood the terminal
         (LOG.debug if getattr(self, "_no_route_logged", False) else LOG.info)(
             "Planning route from %s to %s on the %d × %d arena grid.",
             self.route_start, goal, width, height,
@@ -283,6 +276,7 @@ class Mission:
             result.raw_grid.tolist(), self.route_start, goal,
             resolution_m=self.vision.resolution_m,
         )
+        # [Motion control] the planned waypoints, converted to mm, become the controller path
         self.controller.set_path([self._waypoint_mm(waypoint) for waypoint in self.waypoints or ()])
         self.status = (
             "Route ready. Press Start." if self.waypoints
@@ -295,7 +289,7 @@ class Mission:
             self._no_route_logged = False
             LOG.info("Route search produced %d waypoints in %.2f s.", len(self.waypoints), monotonic() - planned_at)
         if not self.waypoints:
-            # pas de chemin d'ici : on réessaie à chaque image (le robot peut être déplacé), sans Rescan
+            # no route from here: retry on every frame (the robot may be moved), no Rescan needed
             self.planning_grid = None
 
     def _start(self) -> None:
@@ -313,7 +307,7 @@ class Mission:
             self.status = "Paused. Press Start to resume."
         self.driving = False
         self._last_nav_decision = None
-        self.controller.step(None, 0.0)
+        self.controller.step(None, 0.0)   # [Motion control] no pose -> resets the speed limiters, motors at 0
 
     def _log_navigation_decision(
         self, request: nav.MotionRequest, index: int, pose: nav.PosePixels, proximity: list[int],
@@ -347,43 +341,44 @@ class Mission:
     ) -> MotionCommand | None:
         measurement = self._observe(observation) if observation is not None else None
 
-        # ---- kidnapping détecté par les capteurs de sol ----
+        # ---- kidnapping detected by the ground sensors ----
         if lifted:
             if not getattr(self, "_lifted", False):
                 self._lifted = True
-                # on repartira tout seul après le replanning si le robot roulait
+                # restart automatically after replanning if the robot was driving
                 self._resume_after_replan = self.driving or getattr(self, "_resume_after_replan", False)
                 self.pause()
                 LOG.warning("Robot lifted (ground sensors): motors stopped.")
             self.status = "Robot lifted. Put it down on a free (beige) spot."
             return None
         if getattr(self, "_lifted", False):
-            # reposé : on attend une pose cam pr savoir OÙ il est, puis on repart de zéro depuis là
+            # put down: wait for a camera pose to know WHERE it is, then start again from there
             if measurement is None:
                 self.status = "Robot put down. Waiting for the camera to see it..."
                 return None
             self._lifted = False
             LOG.warning("Robot put down at (%.0f, %.0f) mm: replanning from here.", measurement[0], measurement[1])
-            self.filter = PoseEKF(measurement, captured_at=captured_at)   # kalman recalé sur la cam
+            self.filter = PoseEKF(measurement)   # [Kalman] new filter on the camera pose
             self._forget_route()
             self.last_pose_at = captured_at
             if observation is not None:
                 self._plan(observation)
             return self._auto_resume(start_requested)
 
+        # [Kalman] first camera pose -> create the filter. then every loop: predict (wheels) + update (camera)
         update_status = UpdateStatus.NO_MEASUREMENT
         if self.filter is None:
             if measurement is not None:
-                self.filter = PoseEKF(measurement, captured_at=captured_at)
+                self.filter = PoseEKF(measurement)
                 update_status = UpdateStatus.ACCEPTED
         else:
-            v, omega = self.controller.wheels_to_unicycle(*wheels)
-            update_status = self.filter.step(v, omega, dt, measurement, captured_at=captured_at)
+            v, omega = self.controller.wheels_to_unicycle(*wheels)   # [Motion control] measured wheels -> (v, omega)
+            update_status = self.filter.step(v, omega, dt, measurement)   # measurement None = hidden
 
-        if update_status in (UpdateStatus.ACCEPTED, UpdateStatus.KIDNAPPED):
+        if update_status in (UpdateStatus.ACCEPTED, UpdateStatus.KIDNAPPED):   # [Kalman] camera pose used
             self.last_pose_at = captured_at
         if update_status is UpdateStatus.KIDNAPPED and self.waypoints is not None:
-            # kidnapping vu par la cam (saut confirmé sur 5 images) : replanning + on repart tout seul
+            # [Kalman] kidnapping seen by the camera (jump confirmed over 5 frames): replan + restart automatically
             self._resume_after_replan = self.driving or getattr(self, "_resume_after_replan", False)
             self.pause()
             self._forget_route()
@@ -401,16 +396,16 @@ class Mission:
         return self._drive(dt, proximity)
 
     def _forget_route(self) -> None:
-        # nouvelle position -> nouveau chemin (la carte des obstacles est gardée)
+        # new position -> new route (the obstacle map is kept)
         self.planning_grid = None
         self.waypoints = None
         self.route_start = None
         self.target = None
-        self.controller.set_path(())
+        self.controller.set_path(())   # [Motion control] empty path -> stops
         self.nav_state = nav.NavigationState()
 
     def _auto_resume(self, start_requested: bool) -> None:
-        # après un kidnapping : le robot repart seul dès que le nouveau chemin est prêt
+        # after a kidnapping: the robot restarts by itself as soon as the new route is ready
         if getattr(self, "_resume_after_replan", False) and self.waypoints:
             self._resume_after_replan = False
             LOG.info("New route ready after the kidnapping: restarting automatically.")
@@ -423,12 +418,7 @@ class Mission:
         now = monotonic()
         if not self._pose_is_trustworthy(now):
             self.pause()
-            self.status = (
-                f"Camera hidden too long ({now - self.last_pose_at:.1f} s, Kalman ±{self.filter.position_std:.0f} mm). "
-                "Restore the camera view and press Start."
-                if self.filter is not None and self.last_pose_at is not None
-                else "Robot pose lost. Restore the camera view and press Start."
-            )
+            self.status = "Robot pose lost. Restore the camera view and press Start."
             LOG.warning("Robot stopped: %s", self.status)
             return None
         blind = not self._tracking_is_fresh(now)
@@ -437,7 +427,7 @@ class Mission:
             LOG.info("Camera lost: driving on odometry (Kalman)." if blind else "Camera back: Kalman corrected.")
 
         assert self.filter is not None and self.planning_grid is not None and self.waypoints is not None
-        pose = self.filter.pose
+        pose = self.filter.pose   # [Kalman] filtered pose, used by navigation and motion control
         x, y, heading = pose
         pose_px = nav.PosePixels(x / self.mm_per_px, -y / self.mm_per_px, heading)
         request = nav.step_navigation(
@@ -460,6 +450,7 @@ class Mission:
             self.target = self.waypoints[index] if index is not None else None
             velocity = request.velocity
             # Convert the exact velocity that local navigation checked.
+            # [Motion control] obstacle avoidance: navigation gives (v, omega), the controller only converts it
             self.controller.step(None, 0.0)
             self.controller.mode = MotionMode.OVERRIDE
             left, right = self.controller.unicycle_to_wheels(
@@ -470,11 +461,12 @@ class Mission:
         assert request.waypoint_xy is not None and index is not None
         if self.controller.index != index or self.controller.mode is MotionMode.OVERRIDE:
             # Navigation can pick a new route entry after a detour.
+            # [Motion control] resync the controller waypoint with the navigation
             self.controller.index = index
             self.controller.mode = MotionMode.TRACK
             self.controller._segment_start = None
-        command = self.controller.step(pose, dt)
-        if self.controller.finished:
+        command = self.controller.step(pose, dt)   # [Motion control] Kalman pose -> wheel targets
+        if self.controller.finished:   # [Motion control] goal reached
             self.mode = nav.Mode.ARRIVE
             self.target = self.waypoints[-1]
             self.nav_state.terminal_request = nav.MotionRequest(nav.Mode.ARRIVE, waypoint_index=len(self.waypoints) - 1)
@@ -485,7 +477,7 @@ class Mission:
         target = self.waypoints[command.waypoint_index]
         self.target = target
         position = pose_px.x, pose_px.y
-        # stop seulement si le robot est vraiment dans la zone bleue ou loin du segment prévu
+        # stop only if the robot is really in the blue zone or far from the planned segment
         leg_start = self.waypoints[command.waypoint_index - 1] if command.waypoint_index > 0 else self.route_start
         band_px = nav.LEG_TOLERANCE_M / self.vision.resolution_m
         blocker = nav.route_blocker(position, leg_start, target, self.planning_grid, band_px)
@@ -505,6 +497,7 @@ class Mission:
         return command
 
     def _waypoint_mm(self, waypoint: nav.Cell) -> tuple[float, float]:
+        # grid cell (px) -> arena mm, y flipped: the frame used by [Kalman] and [Motion control]
         x, y = waypoint
         return x * self.mm_per_px, -y * self.mm_per_px
 
@@ -576,7 +569,7 @@ class Preview:
         status = f"Driving  |  {mission.mode.name}" if mission.driving else mission.status
         if mission.filter is not None:
             std = mission.filter.position_std
-            # cam cachée -> on roule sur le kalman, on montre son incertitude qui grandit
+            # [Kalman] camera hidden -> driving on the Kalman, show its growing uncertainty
             status += (f"  |  CAMERA HIDDEN - Kalman ±{std:.0f} mm" if getattr(mission, "_blind", False)
                        else f"  |  Kalman ±{std:.0f} mm")
         self._text(canvas, status, (12, 446))
@@ -645,7 +638,7 @@ class Preview:
             center_color = self.TARGET_COLOR if goal == mission.target else self.GOAL_COLOR
             cv2.circle(image, goal, 2, center_color, cv2.FILLED, cv2.LINE_AA)
 
-        if mission.filter is not None:
+        if mission.filter is not None:   # [Kalman] draw the filtered pose, not the raw camera pose
             x, y, heading = mission.filter.pose
             self._draw_robot(image, x / mission.mm_per_px, -y / mission.mm_per_px, heading, mission)
         elif result.robot_pose is not None:
@@ -662,12 +655,9 @@ class Preview:
         cv2.circle(image, center, 2, self.ROBOT_COLOR, cv2.FILLED, cv2.LINE_AA)
 
 
-async def run(
-    robot: AcknowledgedThymioDriver, client: ClientAsync, camera: Camera, vision: Vision,
-    marker_offset_mm: float = 0.0,
-) -> None:
+async def run(robot: AcknowledgedThymioDriver, client: ClientAsync, camera: Camera, vision: Vision) -> None:
     LOG.info("Opening the camera preview.")
-    mission = Mission(vision, marker_offset_mm)
+    mission = Mission(vision)
     preview = Preview()
     raw = None
     result = None
@@ -675,7 +665,7 @@ async def run(
     previous = monotonic()
     camera_started_at = previous
     motors_active = False
-    lifted, lift_raw, lift_since = False, False, previous    # état "robot soulevé" (capteurs de sol)
+    lifted, lift_raw, lift_since = False, False, previous    # "robot lifted" state (ground sensors)
     last_status = None
     next_status_log = previous
     preview.show(raw, result, mission)
@@ -695,17 +685,17 @@ async def run(
             if action == "Rescan":
                 LOG.info("Clearing the existing calibration, map, and route.")
                 vision.reset()
-                mission = Mission(vision, marker_offset_mm)
+                mission = Mission(vision)
                 result = None
 
         client.process_waiting_messages()
         if robot.node.status != client.NODE_STATUS_READY:
             raise RuntimeError("Lost the Thymio connection.")
-        wheels = robot.measured_speeds()
+        wheels = robot.measured_speeds()   # [Kalman] wheel speeds = odometry input
         proximity = robot.prox()
         if proximity is None or len(proximity) != 7 or not all(isfinite(v) for v in (*wheels, *proximity)):
             raise RuntimeError("The Thymio did not provide valid wheel and proximity readings.")
-        # capteurs de sol -> soulevé / reposé, confirmé sur un petit temps (anti faux positifs)
+        # ground sensors -> lifted / put down, confirmed over a short time (avoids false positives)
         if LIFT_THRESHOLD > 0:
             off_ground = all(v < LIFT_THRESHOLD for v in robot.ground())
             if off_ground != lift_raw:
@@ -729,13 +719,14 @@ async def run(
         elif raw is None and now - camera_started_at >= STARTUP_TIMEOUT_S:
             raise RuntimeError(f"No frames received from camera {camera.index}.")
 
+        # dt = real loop time, used by the Kalman prediction and the controller rate limiters
         command = mission.update(
             observation, captured_at, wheels, proximity, now - previous,
             start_requested=action == "Start", lifted=lifted,
         )
         previous = now
         if command is not None:
-            await wait_for_robot(robot.apply(command), MOTOR_TIMEOUT_S, "sending wheel targets")
+            await wait_for_robot(robot.apply(command), MOTOR_TIMEOUT_S, "sending wheel targets")   # [Motion control]
             motors_active = command.left != 0 or command.right != 0
         elif motors_active:
             await wait_for_robot(robot.stop(), MOTOR_TIMEOUT_S, "stopping the motors")
@@ -752,14 +743,24 @@ async def run(
             LOG.info("%s", status)
             if result is not None:
                 LOG.info(
-                    "Vision frame age %.2f s, corners %s, calibrated %s, robot visible %s, goal visible %s.",
-                    monotonic() - captured_at, result.corner_ids, result.calibrated,
+                    "Camera %.0f fps. Vision frame age %.2f s, corners %s, calibrated %s, robot visible %s, goal visible %s.",
+                    camera.fps(), monotonic() - captured_at, result.corner_ids, result.calibrated,
                     result.robot_pose is not None, result.goal_xy is not None,
                 )
                 LOG.debug("Calibration error (cm) %s, camera obstructed %s.", result.calibration_error_cm, result.blind)
             targets = (command.left, command.right) if command is not None else (0, 0)
             LOG.debug("Measured wheels %s, wheel targets %s, proximity %s.", wheels, targets, proximity)
             if mission.filter is not None:
+                # [Kalman] what do we trust? Kalman gain K (camera hidden -> wheels only)
+                ekf = mission.filter
+                if not mission._tracking_is_fresh(monotonic()):
+                    LOG.info("Kalman trust: camera hidden -> wheels 100 %% (±%.0f mm).", ekf.position_std)
+                elif ekf.camera_gain is not None:
+                    kp, ka = ekf.camera_gain
+                    LOG.info(
+                        "Kalman trust: position camera %.0f %% / wheels %.0f %%, angle camera %.0f %% / wheels %.0f %% (±%.0f mm).",
+                        100 * kp, 100 * (1 - kp), 100 * ka, 100 * (1 - ka), ekf.position_std,
+                    )
                 x, y, heading = mission.filter.pose
                 LOG.debug("Filtered pose (%.1f mm, %.1f mm, %.2f rad), target pixel %s.", x, y, heading, mission.target)
             last_status = status
@@ -770,11 +771,10 @@ async def run(
 
 
 async def main(args: argparse.Namespace) -> None:
-    global BLIND_MAX_S, BLIND_MAX_STD_MM, LIFT_THRESHOLD
-    BLIND_MAX_S, BLIND_MAX_STD_MM = args.blind_max_s, args.blind_max_std_mm
+    global LIFT_THRESHOLD
     LIFT_THRESHOLD = args.lift_threshold
     LOG.info("Kidnapping: robot lifted when both ground sensors < %d (0 = off).", LIFT_THRESHOLD)
-    LOG.info("Camera hidden: robot keeps driving on the Kalman for up to %g s or ±%g mm.", BLIND_MAX_S, BLIND_MAX_STD_MM)
+    LOG.info("Camera hidden: robot keeps driving on the Kalman (wheels only), no time limit.")
     defaults = VisionConfig()
     vision = Vision(replace(
         defaults, map_size_cm=tuple(args.arena_cm), aruco_dict=args.aruco_dict,
@@ -821,17 +821,18 @@ async def main(args: argparse.Namespace) -> None:
                 try:
                     await wait_for_robot(robot.leds_off(), STARTUP_TIMEOUT_S, "turning off the LEDs")
                     LOG.info("Thymio LEDs turned off.")
-                except Exception as error:            # pas grave si ça rate : le robot roule quand même
+                except Exception as error:            # not critical if it fails: the robot still drives
                     LOG.warning("Could not turn off the Thymio LEDs. %s", error)
                 await wait_for_robot(robot.stop(), MOTOR_TIMEOUT_S, "sending the motor stop after the LED program")
                 LOG.info("Waiting for wheel speed and horizontal proximity feedback.")
+                # [Motion control] ThymioDriver.start: waits for wheel speeds (Kalman) + proximity
                 await wait_for_robot(
                     robot.start(), STARTUP_TIMEOUT_S, "waiting for wheel speed and proximity feedback",
                 )
                 LOG.info("Thymio sensors are ready. Opening camera %d.", args.camera)
                 camera = Camera(args.camera)
                 camera.start()
-                await run(robot, client, camera, vision, args.marker_offset_mm)
+                await run(robot, client, camera, vision)
             finally:
                 try:
                     LOG.info("Stopping the Thymio before releasing the connection.")
@@ -860,23 +861,14 @@ def parse_args() -> argparse.Namespace:
         "--corner-markers", type=int, nargs=4, default=defaults.corner_marker_ids,
         metavar=("TL", "TR", "BR", "BL"), help="Default: 10 11 12 13",
     )
-    # obstacle = pixel + sombre que ce ratio x la feuille autour. baisser si des ombres deviennent des obstacles
+    # obstacle = pixel darker than this ratio x the surrounding paper. lower it if shadows become obstacles
     parser.add_argument(
         "--obstacle-ratio", type=float, default=defaults.obstacle_ratio_max,
         help=f"obstacle if darker than this fraction of the surrounding paper (default: {defaults.obstacle_ratio_max})",
     )
-    # cam cachée : temps / incertitude max avant que le robot s'arrête (pr observer l'odométrie)
+    # ground sensor threshold for the lift detection (kidnapping)
     parser.add_argument("--lift-threshold", type=int, default=LIFT_THRESHOLD,
                         help=f"robot lifted if both ground sensors read below this, 0 = off (default: {LIFT_THRESHOLD})")
-    parser.add_argument("--blind-max-s", type=float, default=BLIND_MAX_S,
-                        help=f"max time driving with the camera hidden (default: {BLIND_MAX_S:g} s)")
-    parser.add_argument("--blind-max-std-mm", type=float, default=BLIND_MAX_STD_MM,
-                        help=f"max Kalman position uncertainty with the camera hidden (default: {BLIND_MAX_STD_MM:g} mm)")
-    # mesurer à la règle : centre du marqueur -> milieu entre les 2 roues (+ si marqueur derrière l'axe)
-    parser.add_argument(
-        "--marker-offset-mm", type=float, default=0.0,
-        help="distance from the robot marker centre forward to the wheel axle centre, in mm (default: 0)",
-    )
     return parser.parse_args()
 
 
