@@ -442,7 +442,7 @@ class Mission:
         pose_px = nav.PosePixels(x / self.mm_per_px, -y / self.mm_per_px, heading)
         request = nav.step_navigation(
             self.nav_state, pose_px, proximity, self.waypoints, self.planning_grid, self.nav_config,
-            advance_waypoints=False, route_start=self.route_start,
+            route_start=self.route_start,
         )
         self.mode = request.mode
         index = request.waypoint_index

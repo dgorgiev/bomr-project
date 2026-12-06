@@ -64,6 +64,7 @@ class LocalNavState:
 
 def _heading_error(target: float, current: float) -> float:
     """Find the shortest signed turn from the current heading to the target."""
+    # Wrap the difference so crossing the angle boundary only requires a short turn.
     return (target - current + pi) % (2 * pi) - pi
 
 
@@ -132,17 +133,15 @@ def start_local_avoidance(
 
 
 def _avoidance_velocity(
-    front: int, flank: int, sign: int, course_error: float, config: LocalNavConfig,
+    flank: int, sign: int, course_error: float, config: LocalNavConfig,
 ) -> tuple[Velocity, str]:
     """Choose a motion and explain which sensor condition caused it.
 
     The sign selects the detour side. The course error is the turn needed
     to return to the original heading once the box is clear.
     """
+    # The caller uses this steering choice to set the heading of the next straight leg.
     speed, turn = config.avoid_speed_m_s, config.avoid_turn_rad_s
-    # Turn in place when the box is ahead. Follow its edge when it is beside us.
-    if front >= config.enter_threshold:
-        return Velocity(0, sign * turn), "Turning in place because the centre sensors see an obstacle ahead"
     if flank >= config.enter_threshold:
         # Slow down and turn away when the box is very close.
         return Velocity(speed / 2, sign * turn / 2), "Slowing and steering away from a close side obstacle"
@@ -277,6 +276,7 @@ def step_local_navigation(
     front = max(prox_horizontal[1:4])
     flank = prox_horizontal[4 if sign == 1 else 0]
 
+    # Keep checking a chosen return path until the robot reaches the waypoint.
     if state.rejoin_index is not None:
         index = state.rejoin_index
         target = waypoints[index]
