@@ -32,7 +32,6 @@ class VisionConfig:
     aruco_max_width: int = 1600
     marker_mask_margin_cm: float = 1.5
     robot_mask_radius_cm: float = 11.0
-    # forme du thymio mesurée depuis le centre du marqueur : on l'ignore pr la carte (+ son ombre)
     robot_front_cm: float = 7.5
     robot_back_cm: float = 3.5
     robot_half_width_cm: float = 5.0
@@ -272,11 +271,9 @@ def _obstacle_grid(top_view: Image, ignore: Image, config: VisionConfig) -> Imag
     """Keep dark obstacle footprints. Navigation adds robot clearance."""
     brightness = cv2.cvtColor(top_view, cv2.COLOR_BGR2HSV)[:, :, 2]
     blurred = cv2.GaussianBlur(brightness, (5, 5), 0)
-    # luminosité de la feuille autour de chaque pixel : max local (efface les obstacles) puis lissage
     k = round(config.background_kernel_cm * config.px_per_cm) | 1
     background = cv2.dilate(blurred, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
     background = cv2.GaussianBlur(background, (0, 0), k / 4)
-    # relatif à la feuille -> marche aussi à l'ombre ou si la lumière change
     dark = blurred.astype(np.float32) < config.obstacle_ratio_max * background.astype(np.float32)
     mask = dark.astype(np.uint8) * 255
     mask[ignore != 0] = 0
