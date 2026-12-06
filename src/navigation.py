@@ -23,11 +23,17 @@ Cell = tuple[int, int]
 Grid = Sequence[Sequence[int]]
 
 DEFAULT_RESOLUTION_M = 0.002  # Metres per pixel in the rectified image.
-DEFAULT_ROBOT_RADIUS_M = 0.05  # Inflation for fixed obstacles and the arena border.
-LEG_TOLERANCE_M = 0.04  # Tracking tolerance around an approved route segment.
-CENTER_PREF_M = 0.05  # A* penalizes cells closer than this to the blue zone.
-CENTER_WEIGHT = 8.0  # Strength of the penalty near the blue zone.
-SIMPLIFY_TOLERANCE_M = 0.01  # Maximum deviation when replacing A* steps with a straight leg.
+DEFAULT_ROBOT_RADIUS_M = 0.05   # demi-largeur mesurée depuis le centre du marqueur (5 cm de chaque côté), avant 6 cm
+DEFAULT_SAFETY_MARGIN_M = 0.02  # marge en + pr placer le chemin, avant 4 cm -> passages min 15 cm au lieu de 20
+# écart max toléré au segment prévu avant d'arrêter (bruit cam, courbe au démarrage). La sécurité vient
+# de la zone bleue (le centre n'y entre jamais), pas de cette tolérance -> pas liée à la marge ci-dessus
+LEG_TOLERANCE_M = 0.04
+WAYPOINT_MARGIN_STEP_PENALTY = 8
+# chemin au milieu de l'espace libre : une case à moins de CENTER_PREF_M de la zone bleue coûte + cher
+# (jusqu'à x(1+CENTER_WEIGHT) collé au bleu) -> l'A* préfère le centre des couloirs (idée du voronoï)
+CENTER_PREF_M = 0.05
+CENTER_WEIGHT = 8.0
+SIMPLIFY_TOLERANCE_M = 0.01   # les lignes droites restent à moins de 1 cm du chemin centré
 
 
 def prepare_map(
@@ -383,5 +389,6 @@ def step_navigation(
     state.waypoint_index = result  # Local avoidance returns the waypoint it reached.
     state.detour = None
     return _follow_route(
-        state, pose, waypoints, planning_grid, route_start, band_px,
+        state, pose, waypoints, planning_grid, config.waypoint_tolerance_px,
+        advance_waypoints=advance_waypoints, route_start=route_start, band_px=band_px,
     )
